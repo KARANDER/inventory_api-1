@@ -1,5 +1,5 @@
 const db = require('../config/db');
-const { recalculateSupplierKGBalances } = require('../utils/supplier_balance_helper');
+const { isRupeesOnlyMaterialType, recalculateSupplierKGBalances } = require('../utils/supplier_balance_helper');
 
 let kgTransferColsPromise = null;
 const ensureKgTransferColumn = async (columnName, alterSql) => {
@@ -116,9 +116,15 @@ const SupplierKGDeduction = {
       }
 
       const materialType1 = await getMaterialTypeForSupplier(connection, supplier1Id, data.material_type);
+      if (isRupeesOnlyMaterialType(materialType1)) {
+        throw new Error('This supplier is set to (SC + LB * KG/12) Rupees-only mode and does not use Deduct Net KG (SC / CO).');
+      }
 
       if (supplier2Id && hasLinkedCol && hasTransferCol) {
         const materialType2 = await getMaterialTypeForSupplier(connection, supplier2Id, 'SC');
+        if (isRupeesOnlyMaterialType(materialType2)) {
+          throw new Error('Second supplier is set to (SC + LB * KG/12) Rupees-only mode and does not use Deduct Net KG (SC / CO).');
+        }
 
         const [res1] = hasEntryTypeCol
           ? await connection.query(
@@ -378,6 +384,9 @@ const SupplierKGDeduction = {
       }
 
       const materialType1 = await getMaterialTypeForSupplier(connection, supplier1Id, existing.material_type);
+      if (isRupeesOnlyMaterialType(materialType1)) {
+        throw new Error('This supplier is set to (SC + LB * KG/12) Rupees-only mode and does not use Deduct Net KG (SC / CO).');
+      }
       const entryType1 = normalizeEntryType(
         data.entry_type !== undefined ? data.entry_type : existing.entry_type,
         'CR'
@@ -395,6 +404,9 @@ const SupplierKGDeduction = {
 
       if (supplier2Id && hasLinkedCol && hasTransferCol) {
         const materialType2 = await getMaterialTypeForSupplier(connection, supplier2Id, 'SC');
+        if (isRupeesOnlyMaterialType(materialType2)) {
+          throw new Error('Second supplier is set to (SC + LB * KG/12) Rupees-only mode and does not use Deduct Net KG (SC / CO).');
+        }
 
         if (pairedRow) {
           await connection.query(

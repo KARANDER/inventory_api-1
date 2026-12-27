@@ -1,5 +1,5 @@
 const db = require('../config/db');
-const { recalculateSupplierKGBalances, recalculateSupplierPIBalances } = require('../utils/supplier_balance_helper');
+const { isRupeesOnlyMaterialType, recalculateSupplierKGBalances, recalculateSupplierPIBalances } = require('../utils/supplier_balance_helper');
 const { recalculateCustomerBalances } = require('../utils/customer_balance_helper');
 
 const sanitizeDate = (val) => {
@@ -336,8 +336,10 @@ const Contact = {
         const opNo1 = baseData.details?.opening_no_1 !== undefined && baseData.details?.opening_no_1 !== "" ? (parseFloat(baseData.details.opening_no_1) || 0) : (parseFloat(no_1) || 0);
         const opNo2 = baseData.details?.opening_no_2 !== undefined && baseData.details?.opening_no_2 !== "" ? (parseFloat(baseData.details.opening_no_2) || 0) : (parseFloat(no_2) || 0);
         const opBal = baseData.details?.opening_balance !== undefined && baseData.details?.opening_balance !== "" ? (parseFloat(baseData.details.opening_balance) || 0) : (total_amount !== undefined && total_amount !== "" ? (parseFloat(total_amount) || 0) : (opNo1 + opNo2));
-        const opNetKg = parseFloat(opening_net_kg || baseData.details?.opening_net_kg || 0) || 0;
         const matType = material_type || baseData.details?.material_type || null;
+        const opNetKg = isRupeesOnlyMaterialType(matType)
+          ? 0
+          : parseFloat(opening_net_kg || baseData.details?.opening_net_kg || 0) || 0;
         const opDueDate = sanitizeDate(opening_due_date ?? baseData.opening_due_date);
 
         const supplierCols = [
@@ -536,6 +538,12 @@ const Contact = {
         // Auto-set note_date to current date when note is updated
         if (details.note !== undefined && !details.note_date) {
           details.note_date = new Date().toISOString().split('T')[0]; // YYYY-MM-DD format
+        }
+
+        // Rupees-only (SC + LB * KG/12) suppliers never keep a Net KG balance
+        if (isRupeesOnlyMaterialType(details.material_type)) {
+          details.opening_net_kg = 0;
+          details.total_net_kg = 0;
         }
 
         for (const [key, value] of Object.entries(details)) {

@@ -1,5 +1,5 @@
 const db = require('../config/db');
-const { recalculateSupplierPIBalances, recalculateSupplierKGBalances } = require('../utils/supplier_balance_helper');
+const { isRupeesOnlyMaterialType, recalculateSupplierPIBalances, recalculateSupplierKGBalances } = require('../utils/supplier_balance_helper');
 const StockHistory = require('./stock_history_model');
 
 let piPcsColumnsPromise = null;
@@ -388,6 +388,9 @@ const PurchaseInvoice = {
           );
           if (matRows.length > 0 && matRows[0].material_type) {
             sanitizedInvoice.material_type = matRows[0].material_type;
+            if (isRupeesOnlyMaterialType(sanitizedInvoice.material_type)) {
+              sanitizedInvoice.balance_net_kg = 0;
+            }
           }
         } catch (mErr) {
           console.warn('Could not fetch supplier material_type for PI:', mErr.message);
@@ -1124,7 +1127,10 @@ const PurchaseInvoice = {
     const dataQuery = `
       SELECT pi.*,
         c.contact_name AS supplier_contact_name,
-        COALESCE(NULLIF(pi.material_type, ''), sd.material_type) AS material_type,
+        CASE
+          WHEN UPPER(COALESCE(sd.material_type, '')) IN ('RS', 'RUPEES', 'SC_LB') THEN 'RS'
+          ELSE COALESCE(NULLIF(pi.material_type, ''), sd.material_type)
+        END AS material_type,
         CASE
           WHEN pi.balance_due = 0 AND pi.total_amount > 0 THEN 'Paid'
           WHEN pi.balance_due > 0 AND pi.balance_due < pi.total_amount THEN 'Partial'

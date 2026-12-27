@@ -203,6 +203,15 @@ async function recalculateAllSuppliersBalances(existingConnection = null) {
 }
 
 /**
+ * Return true when supplier material_type represents Rupees-only billing
+ * (SC + LB * KG/12), where no SC/CO Net KG ledger is tracked.
+ */
+function isRupeesOnlyMaterialType(val) {
+  const norm = String(val || '').trim().toUpperCase();
+  return norm === 'RS' || norm === 'RUPEES' || norm === 'SC_LB' || norm === '(SC + LB * KG/12)';
+}
+
+/**
  * Recalculate FIFO purchase invoice Net KG balances and total Net KG balance for a supplier.
  * 
  * Ensures:
@@ -258,8 +267,9 @@ async function recalculateSupplierKGBalances(identifier, existingConnection = nu
       'SELECT id, material_type, opening_net_kg, total_net_kg FROM supplier_details WHERE contact_id = ? LIMIT 1',
       [cId]
     );
-    const openingNetKg = Math.max(0, parseFloat(sdRows[0]?.opening_net_kg) || 0);
     const materialType = sdRows[0]?.material_type || null;
+    const isRupeesOnly = isRupeesOnlyMaterialType(materialType);
+    const openingNetKg = isRupeesOnly ? 0 : Math.max(0, parseFloat(sdRows[0]?.opening_net_kg) || 0);
 
     // Step 3: Get total KG credits and debits for this supplier
     const [kgEntryCols] = await conn.query("SHOW COLUMNS FROM supplier_kg_deductions LIKE 'entry_type'");
@@ -307,8 +317,8 @@ async function recalculateSupplierKGBalances(identifier, existingConnection = nu
       piParams
     );
 
-    // Step 5: FIFO Allocation for Net KG
-    let remainingDeduction = Math.max(0, totalKgDeductions);
+    // Step 5: FIFO Allocation for Net KG (zeroed out for RS / SC+LB*KG/12 suppliers)
+    let remainingDeduction = isRupeesOnly ? 0 : Math.max(0, totalKgDeductions);
 
     // 1. Settle opening Net KG first
     const settledOpeningKg = Math.min(remainingDeduction, openingNetKg);
@@ -323,9 +333,13 @@ async function recalculateSupplierKGBalances(identifier, existingConnection = nu
       const invNetKg = parseFloat(inv.calculated_net_kg) || 0;
       totalInvoicesNetKg += invNetKg;
 
-      const kgDeduction = Math.min(remainingDeduction, invNetKg);
-      const correctBalanceNetKg = Math.max(0, parseFloat((invNetKg - kgDeduction).toFixed(3)));
-      remainingDeduction -= kgDeduction;
+      const kgDeduction = isRupeesOnly ? 0 : Math.min(remainingDeduction, invNetKg);
+      const correctBalanceNetKg = isRupeesOnly
+        ? 0
+        : Math.max(0, parseFloat((invNetKg - kgDeduction).toFixed(3)));
+      if (!isRupeesOnly) {
+        remainingDeduction -= kgDeduction;
+      }
       totalPINetKgDue += correctBalanceNetKg;
 
       const currentBalanceNetKg = parseFloat(inv.balance_net_kg) || 0;
@@ -338,7 +352,7 @@ async function recalculateSupplierKGBalances(identifier, existingConnection = nu
         (materialType && currentMatType !== materialType)
       ) {
         await conn.query(
-          'UPDATE purchase_invoices SET total_net_kg = ?, balance_net_kg = ?, material_type = COALESCE(material_type, ?) WHERE id = ?',
+          'UPDATE purchase_invoices SET total_net_kg = ?, balance_net_kg = ?, material_type = COALESCE(?, material_type) WHERE id = ?',
           [invNetKg, correctBalanceNetKg, materialType, inv.id]
         );
         updatedInvoices.push({
@@ -352,11 +366,13 @@ async function recalculateSupplierKGBalances(identifier, existingConnection = nu
     }
 
     // Step 6: Sync supplier_details total_net_kg
-    // Total Net KG = Opening Net KG + All PI Net KG + Debit Adjustments - Credit Deductions
-    const calculatedSupplierTotalNetKg = parseFloat((openingNetKg + totalInvoicesNetKg + totalKgDebits - totalKgCredits).toFixed(3));
+    // Total Net KG = Opening Net KG + All PI Net KG + Debit Adjustments - Credit Deductions (always 0 for RS suppliers)
+    const calculatedSupplierTotalNetKg = isRupeesOnly
+      ? 0
+      : parseFloat((openingNetKg + totalInvoicesNetKg + totalKgDebits - totalKgCredits).toFixed(3));
     if (sdRows.length > 0) {
       await conn.query(
-        'UPDATE supplier_details SET total_net_kg = ?, material_type = COALESCE(material_type, ?) WHERE contact_id = ?',
+        'UPDATE supplier_details SET total_net_kg = ?, material_type = COALESCE(?, material_type) WHERE contact_id = ?',
         [calculatedSupplierTotalNetKg, materialType, cId]
       );
     }
@@ -389,6 +405,7 @@ async function recalculateSupplierKGBalances(identifier, existingConnection = nu
 }
 
 module.exports = {
+  isRupeesOnlyMaterialType,
   recalculateSupplierPIBalances,
   recalculateAllSuppliersBalances,
   recalculateSupplierKGBalances
