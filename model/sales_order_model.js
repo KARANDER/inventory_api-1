@@ -210,6 +210,28 @@ const SalesOrder = {
             : Math.round(newInit * effRatePcs * 100) / 100;
         }
       }
+    } else if (orderData.quantity_pcs !== undefined && orderData.quantity_pcs !== null && orderData.quantity_pcs !== '') {
+      const [existingRows] = await db.query(
+        'SELECT initial_qty, quantity_pcs FROM sales_orders WHERE id = ?',
+        [id]
+      );
+      if (existingRows.length > 0) {
+        const existing = existingRows[0];
+        const currentRemaining = parseFloat(existing.quantity_pcs) || 0;
+        const currentInit = existing.initial_qty == null
+          ? currentRemaining
+          : (parseFloat(existing.initial_qty) || 0);
+        const alreadyInvoiced = Math.max(0, currentInit - currentRemaining);
+        const newRemaining = Math.max(0, parseFloat(orderData.quantity_pcs) || 0);
+
+        if (alreadyInvoiced > 0) {
+          throw new Error(`Cannot edit Qtn/Pcs directly (${alreadyInvoiced} pcs already invoiced/dispatched); edit initial_qty instead`);
+        }
+
+        orderData.quantity_pcs = newRemaining;
+        orderData.initial_qty = newRemaining;
+        orderData.invoice_status = 'Uninvoiced';
+      }
     } else {
       delete orderData.initial_qty;
       delete orderData.invoice_status;
