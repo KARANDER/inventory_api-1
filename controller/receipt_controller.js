@@ -1,6 +1,26 @@
+const db = require('../config/db');
 const Receipt = require('../model/receipt_model');
-const { logUserActivity } = require('../utils/activityLogger');
+const { logUserActivity, recordAuditAndUndo } = require('../utils/activityLogger');
+const { compareChanges, buildCreateSnapshot, buildDeleteSnapshot } = require('../utils/compareChanges');
 const SalesLock = require('../model/sales_lock_model');
+
+const loadReceiptSnapshot = async (id) => {
+  const [rows] = await db.query('SELECT * FROM receipts WHERE id = ? LIMIT 1', [id]);
+  if (!rows.length) return null;
+  const r = rows[0];
+  let pairedSupplierId = null;
+  if (r.account_id === null && r.linked_payment_id) {
+    const [pRows] = await db.query('SELECT contact_id FROM payments WHERE id = ? LIMIT 1', [r.linked_payment_id]);
+    if (pRows.length) pairedSupplierId = pRows[0].contact_id;
+  }
+  return {
+    ...r,
+    is_direct_transfer: r.account_id === null && Boolean(pairedSupplierId),
+    customer_id: r.contact_id,
+    supplier_id: pairedSupplierId,
+    paired_supplier_id: pairedSupplierId
+  };
+};
 
 const receiptController = {
   createReceipt: async (req, res) => {
@@ -24,13 +44,23 @@ const receiptController = {
       };
 
       const newReceipt = await Receipt.create(receiptData);
-      await logUserActivity(req, {
+      const afterSnapshot = await loadReceiptSnapshot(newReceipt.id);
+      const recLabel = `Receipt #${newReceipt.id}${newReceipt.amount ? ` (₹${newReceipt.amount})` : ''}`;
+      const { undoActionId } = await recordAuditAndUndo(req, {
         model_name: 'receipts',
         action_type: 'CREATE',
+        undo_action_type: 'CREATE_RECEIPT',
         record_id: newReceipt.id,
-        description: 'Created receipt'
+        record_identifier: recLabel,
+        record_label: recLabel,
+        description: `Created ${recLabel}`,
+        target_table: 'receipts',
+        undo_mode: 'CUSTOM_HANDLER',
+        after_data: afterSnapshot || newReceipt,
+        changes: buildCreateSnapshot(newReceipt),
+        action_data: { receipt_id: newReceipt.id }
       });
-      res.status(201).json({ success: true, message: "Receipt created and account balance updated.", data: newReceipt });
+      res.status(201).json({ success: true, message: "Receipt created and account balance updated.", data: newReceipt, undoActionId });
     } catch (error) {
       res.status(500).json({ success: false, message: 'Server Error', error: error.message });
     }
@@ -63,14 +93,26 @@ const receiptController = {
       const updateData = { ...req.body, user_id };
       if (image_url) updateData.image_url = image_url;
 
+      const oldSnapshot = await loadReceiptSnapshot(receiptId);
       const updatedReceipt = await Receipt.update(receiptId, updateData);
-      await logUserActivity(req, {
+      const afterSnapshot = await loadReceiptSnapshot(receiptId);
+      const recLabel = `Receipt #${receiptId}`;
+      const { undoActionId } = await recordAuditAndUndo(req, {
         model_name: 'receipts',
         action_type: 'UPDATE',
+        undo_action_type: oldSnapshot ? 'UPDATE_RECEIPT' : null,
         record_id: receiptId,
-        description: 'Updated receipt'
+        record_identifier: recLabel,
+        record_label: recLabel,
+        description: `Updated ${recLabel}`,
+        target_table: 'receipts',
+        undo_mode: 'CUSTOM_HANDLER',
+        before_data: oldSnapshot,
+        after_data: afterSnapshot || updatedReceipt,
+        changes: oldSnapshot ? compareChanges(oldSnapshot, afterSnapshot || updateData) : null,
+        action_data: { receipt_id: Number(receiptId) }
       });
-      res.status(200).json({ success: true, message: "Receipt updated successfully.", data: updatedReceipt });
+      res.status(200).json({ success: true, message: "Receipt updated successfully.", data: updatedReceipt, undoActionId });
     } catch (error) {
       res.status(500).json({ success: false, message: "Server Error", error: error.message });
     }
@@ -79,17 +121,27 @@ const receiptController = {
   deleteReceipt: async (req, res) => {
     try {
       const receiptId = req.body.id;
+      const oldSnapshot = await loadReceiptSnapshot(receiptId);
       const affectedRows = await Receipt.delete(receiptId);
       if (affectedRows === 0) {
         return res.status(404).json({ success: false, message: 'Receipt not found' });
       }
-      await logUserActivity(req, {
+      const recLabel = `Receipt #${receiptId}${oldSnapshot?.amount ? ` (₹${oldSnapshot.amount})` : ''}`;
+      const { undoActionId } = await recordAuditAndUndo(req, {
         model_name: 'receipts',
         action_type: 'DELETE',
+        undo_action_type: oldSnapshot ? 'DELETE_RECEIPT' : null,
         record_id: receiptId,
-        description: 'Deleted receipt'
+        record_identifier: recLabel,
+        record_label: recLabel,
+        description: `Deleted ${recLabel}`,
+        target_table: 'receipts',
+        undo_mode: 'CUSTOM_HANDLER',
+        before_data: oldSnapshot,
+        changes: oldSnapshot ? buildDeleteSnapshot(oldSnapshot) : null,
+        action_data: { receipt_id: Number(receiptId) }
       });
-      res.status(200).json({ success: true, message: "Receipt deleted successfully." });
+      res.status(200).json({ success: true, message: "Receipt deleted successfully.", undoActionId });
     } catch (error) {
       res.status(500).json({ success: false, message: "Server Error", error: error.message });
     }
@@ -124,24 +176,37 @@ const receiptController = {
 
       let deletedCount = 0;
       const failed = [];
+      const deletedSnapshots = [];
 
       for (const id of ids) {
         try {
+          const snap = await loadReceiptSnapshot(id);
           const affectedRows = await Receipt.delete(id);
           if (affectedRows === 0) {
             failed.push({ id, message: 'Receipt not found' });
           } else {
             deletedCount++;
-            await logUserActivity(req, {
-              model_name: 'receipts',
-              action_type: 'DELETE',
-              record_id: id,
-              description: 'Deleted receipt (batch)'
-            });
+            if (snap) deletedSnapshots.push(snap);
           }
         } catch (error) {
           failed.push({ id, message: error.message });
         }
+      }
+
+      if (deletedSnapshots.length > 0) {
+        await recordAuditAndUndo(req, {
+          model_name: 'receipts',
+          action_type: 'BATCH_DELETE',
+          undo_action_type: 'BATCH_DELETE_RECEIPTS',
+          record_id: deletedSnapshots.map((r) => r.id).join(','),
+          record_identifier: `${deletedSnapshots.length} Receipt(s)`,
+          description: `Batch deleted ${deletedSnapshots.length} receipt(s)`,
+          target_table: 'receipts',
+          undo_mode: 'CUSTOM_HANDLER',
+          before_data: deletedSnapshots,
+          changes: { deleted_count: { old: deletedSnapshots.length, new: 0 } },
+          action_data: { ids: deletedSnapshots.map((r) => r.id) }
+        });
       }
 
       res.status(200).json({ success: true, deletedCount, failed });
@@ -195,18 +260,27 @@ const receiptController = {
       };
 
       const result = await Receipt.createDirectSupplierTransfer(transferData);
+      const afterSnapshot = await loadReceiptSnapshot(result.receipt_id);
 
-      await logUserActivity(req, {
+      const { undoActionId } = await recordAuditAndUndo(req, {
         model_name: 'receipts',
         action_type: 'CREATE',
+        undo_action_type: 'CREATE_DIRECT_TRANSFER',
         record_id: result.receipt_id,
-        description: `Direct transfer of ₹ ${result.amount} from Customer (${result.customer_name}) to Supplier (${result.supplier_name})`
+        record_identifier: `Direct Transfer #${result.receipt_id} (₹${result.amount})`,
+        description: `Direct transfer of ₹ ${result.amount} from Customer (${result.customer_name}) to Supplier (${result.supplier_name})`,
+        target_table: 'receipts',
+        undo_mode: 'CUSTOM_HANDLER',
+        after_data: afterSnapshot || result,
+        changes: buildCreateSnapshot(result),
+        action_data: { receipt_id: result.receipt_id }
       });
 
       res.status(201).json({
         success: true,
         message: 'Direct supplier transfer processed successfully.',
-        data: result
+        data: result,
+        undoActionId
       });
     } catch (error) {
       console.error('Error in createDirectSupplierTransfer:', error);
@@ -231,19 +305,30 @@ const receiptController = {
         user_id
       };
 
+      const oldSnapshot = await loadReceiptSnapshot(id);
       const result = await Receipt.updateDirectSupplierTransfer(id, transferData);
+      const afterSnapshot = await loadReceiptSnapshot(id);
 
-      await logUserActivity(req, {
+      const { undoActionId } = await recordAuditAndUndo(req, {
         model_name: 'receipts',
         action_type: 'UPDATE',
+        undo_action_type: oldSnapshot ? 'UPDATE_RECEIPT' : null,
         record_id: id,
-        description: `Updated direct transfer of ₹ ${result.amount} from Customer (${result.customer_name}) to Supplier (${result.supplier_name})`
+        record_identifier: `Direct Transfer #${id} (₹${result.amount})`,
+        description: `Updated direct transfer of ₹ ${result.amount} from Customer (${result.customer_name}) to Supplier (${result.supplier_name})`,
+        target_table: 'receipts',
+        undo_mode: 'CUSTOM_HANDLER',
+        before_data: oldSnapshot,
+        after_data: afterSnapshot || result,
+        changes: oldSnapshot ? compareChanges(oldSnapshot, afterSnapshot || result) : null,
+        action_data: { receipt_id: Number(id) }
       });
 
       res.status(200).json({
         success: true,
         message: 'Direct supplier transfer updated successfully.',
-        data: result
+        data: result,
+        undoActionId
       });
     } catch (error) {
       console.error('Error in updateDirectSupplierTransfer:', error);

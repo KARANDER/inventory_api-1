@@ -1,6 +1,7 @@
 const SupplierKGDeduction = require('../model/supplier_kg_model');
 const { recalculateSupplierKGBalances } = require('../utils/supplier_balance_helper');
-const { logUserActivity } = require('../utils/activityLogger');
+const { logUserActivity, recordAuditAndUndo } = require('../utils/activityLogger');
+const { compareChanges, buildCreateSnapshot, buildDeleteSnapshot } = require('../utils/compareChanges');
 
 const supplierKGController = {
   createDeduction: async (req, res) => {
@@ -37,27 +38,30 @@ const supplierKGController = {
         supplier2_entry_type: partnerEntryType,
       });
 
-      if (logUserActivity) {
-        try {
-          await logUserActivity(req, {
-            model_name: 'supplier_kg_deductions',
-            action_type: 'CREATE',
-            record_id: result.id,
-            description: partnerId
-              ? `Transferred ${net_kg} Net KG between suppliers ${contact_id} (${result.entry_type}) & ${partnerId} (${result.transfer_entry_type})`
-              : `Recorded ${net_kg} Net KG (${result.entry_type}) for supplier ${contact_id}`
-          });
-        } catch (e) {
-          console.warn('Activity log failed:', e.message);
-        }
-      }
+      const afterSnapshot = await SupplierKGDeduction.getById(result.id);
+      const { undoActionId } = await recordAuditAndUndo(req, {
+        model_name: 'supplier_kg_deductions',
+        action_type: 'CREATE',
+        undo_action_type: 'CREATE_SUPPLIER_KG',
+        record_id: result.id,
+        record_identifier: `KG #${result.id} (${net_kg} kg)`,
+        description: partnerId
+          ? `Transferred ${net_kg} Net KG between suppliers ${contact_id} (${result.entry_type}) & ${partnerId} (${result.transfer_entry_type})`
+          : `Recorded ${net_kg} Net KG (${result.entry_type}) for supplier ${contact_id}`,
+        target_table: 'supplier_kg_deductions',
+        undo_mode: 'CUSTOM_HANDLER',
+        after_data: afterSnapshot || result,
+        changes: buildCreateSnapshot(afterSnapshot || result),
+        action_data: { deduction_id: result.id }
+      });
 
       res.status(201).json({
         success: true,
         message: partnerId
           ? 'Supplier-to-supplier Net KG transfer recorded successfully'
           : 'Net KG entry recorded successfully',
-        data: result
+        data: result,
+        undoActionId
       });
     } catch (error) {
       console.error('Error creating Net KG deduction:', error);
@@ -135,6 +139,7 @@ const supplierKGController = {
             ? transfer_entry_type
             : undefined;
 
+      const oldSnapshot = await SupplierKGDeduction.getById(id);
       const result = await SupplierKGDeduction.update(id, {
         contact_id,
         supplier2_id: partnerId,
@@ -144,24 +149,28 @@ const supplierKGController = {
         entry_type,
         supplier2_entry_type: partnerEntryType,
       });
+      const afterSnapshot = await SupplierKGDeduction.getById(id);
 
-      if (logUserActivity) {
-        try {
-          await logUserActivity(req, {
-            model_name: 'supplier_kg_deductions',
-            action_type: 'UPDATE',
-            record_id: id,
-            description: `Updated Net KG deduction ${id}`
-          });
-        } catch (e) {
-          console.warn('Activity log failed:', e.message);
-        }
-      }
+      const { undoActionId } = await recordAuditAndUndo(req, {
+        model_name: 'supplier_kg_deductions',
+        action_type: 'UPDATE',
+        undo_action_type: oldSnapshot ? 'UPDATE_SUPPLIER_KG' : null,
+        record_id: id,
+        record_identifier: `KG #${id}`,
+        description: `Updated Net KG deduction ${id}`,
+        target_table: 'supplier_kg_deductions',
+        undo_mode: 'CUSTOM_HANDLER',
+        before_data: oldSnapshot,
+        after_data: afterSnapshot || result,
+        changes: oldSnapshot ? compareChanges(oldSnapshot, afterSnapshot || result) : null,
+        action_data: { deduction_id: Number(id) }
+      });
 
       res.status(200).json({
         success: true,
         message: 'Net KG deduction updated and balances recalculated',
-        data: result
+        data: result,
+        undoActionId
       });
     } catch (error) {
       console.error('Error updating Net KG deduction:', error);
@@ -176,25 +185,28 @@ const supplierKGController = {
         return res.status(400).json({ success: false, message: 'Deduction ID is required' });
       }
 
+      const oldSnapshot = await SupplierKGDeduction.getById(id);
       const result = await SupplierKGDeduction.delete(id);
 
-      if (logUserActivity) {
-        try {
-          await logUserActivity(req, {
-            model_name: 'supplier_kg_deductions',
-            action_type: 'DELETE',
-            record_id: id,
-            description: `Deleted Net KG deduction ${id}`
-          });
-        } catch (e) {
-          console.warn('Activity log failed:', e.message);
-        }
-      }
+      const { undoActionId } = await recordAuditAndUndo(req, {
+        model_name: 'supplier_kg_deductions',
+        action_type: 'DELETE',
+        undo_action_type: oldSnapshot ? 'DELETE_SUPPLIER_KG' : null,
+        record_id: id,
+        record_identifier: `KG #${id}${oldSnapshot?.net_kg ? ` (${oldSnapshot.net_kg} kg)` : ''}`,
+        description: `Deleted Net KG deduction ${id}`,
+        target_table: 'supplier_kg_deductions',
+        undo_mode: 'CUSTOM_HANDLER',
+        before_data: oldSnapshot,
+        changes: oldSnapshot ? buildDeleteSnapshot(oldSnapshot) : null,
+        action_data: { deduction_id: Number(id) }
+      });
 
       res.status(200).json({
         success: true,
         message: 'Net KG deduction deleted and balances recalculated',
-        data: result
+        data: result,
+        undoActionId
       });
     } catch (error) {
       console.error('Error deleting Net KG deduction:', error);
@@ -208,25 +220,32 @@ const supplierKGController = {
       if (!Array.isArray(ids) || ids.length === 0) {
         return res.status(400).json({ success: false, message: 'ids array is required' });
       }
+      const deletedSnapshots = [];
+      for (const id of ids) {
+        const snap = await SupplierKGDeduction.getById(id);
+        if (snap) deletedSnapshots.push(snap);
+      }
       const result = await SupplierKGDeduction.batchDelete(ids);
 
-      if (logUserActivity) {
-        try {
-          await logUserActivity(req, {
-            model_name: 'supplier_kg_deductions',
-            action_type: 'BATCH_DELETE',
-            record_id: null,
-            description: `Batch deleted ${result.deletedCount} Net KG deduction(s)`
-          });
-        } catch (e) {
-          console.warn('Activity log failed:', e.message);
-        }
-      }
+      const { undoActionId } = await recordAuditAndUndo(req, {
+        model_name: 'supplier_kg_deductions',
+        action_type: 'BATCH_DELETE',
+        undo_action_type: deletedSnapshots.length > 0 ? 'BATCH_DELETE_SUPPLIER_KG' : null,
+        record_id: ids.join(','),
+        record_identifier: `${result.deletedCount} Net KG entry(s)`,
+        description: `Batch deleted ${result.deletedCount} Net KG deduction(s)`,
+        target_table: 'supplier_kg_deductions',
+        undo_mode: 'CUSTOM_HANDLER',
+        before_data: deletedSnapshots,
+        changes: { deleted_count: { old: deletedSnapshots.length, new: 0 } },
+        action_data: { ids }
+      });
 
       res.status(200).json({
         success: true,
         message: `Successfully deleted ${result.deletedCount} Net KG deduction(s)`,
-        ...result
+        ...result,
+        undoActionId
       });
     } catch (error) {
       console.error('Error batch deleting Net KG deductions:', error);

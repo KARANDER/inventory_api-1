@@ -1,7 +1,7 @@
 const SalesOrder = require('../model/sales_order_model');
 const db = require('../config/db');
-const { logUserActivity } = require('../utils/activityLogger');
-const { compareChanges } = require('../utils/compareChanges');
+const { logUserActivity, recordAuditAndUndo } = require('../utils/activityLogger');
+const { compareChanges, buildCreateSnapshot, buildDeleteSnapshot } = require('../utils/compareChanges');
 const SalesLock = require('../model/sales_lock_model');
 const UndoAction = require('../model/undo_action_model');
 
@@ -29,11 +29,16 @@ const salesOrderController = {
         created_by
       };
       const newOrder = await SalesOrder.create(orderData);
+      const soLabel = `SO #${orderData.order_number || newOrder.id}${orderData.code_user ? ` (${orderData.code_user})` : ''}`;
       await logUserActivity(req, {
         model_name: 'sales_orders',
         action_type: 'CREATE',
         record_id: newOrder.id,
-        description: 'Created sales order'
+        record_identifier: soLabel,
+        record_label: soLabel,
+        description: `Created ${soLabel}`,
+        after_data: newOrder,
+        changes: buildCreateSnapshot(newOrder)
       });
       const undoActionId = await UndoAction.recordAction({
         user_id: req.user?.id,
@@ -41,8 +46,11 @@ const salesOrderController = {
         module: 'sales_orders',
         action_type: 'CREATE_SALES_ORDER',
         record_id: newOrder.id,
-        record_identifier: `Order #${orderData.order_number || newOrder.id}`,
+        record_identifier: soLabel,
         description: `Created Sales Order #${orderData.order_number || newOrder.id}`,
+        target_table: 'sales_orders',
+        undo_mode: 'DELETE_INSERTED',
+        after_data: newOrder,
         action_data: {
           order_id: newOrder.id,
           order_number: orderData.order_number
@@ -107,16 +115,26 @@ const salesOrderController = {
         return res.status(404).json({ success: false, message: 'Sales order not found' });
       }
 
-      // Compare old vs new values and log changes
-      const changes = compareChanges(oldRecord, mappedData);
-      await logUserActivity(req, {
+      // Compare old vs new values and log changes + record undo
+      const updatedRecord = (await SalesOrder.findById(id)) || { ...oldRecord, ...mappedData };
+      const changes = compareChanges(oldRecord, updatedRecord);
+      const soLabel = `SO #${updatedRecord.order_number || id}${updatedRecord.code_user ? ` (${updatedRecord.code_user})` : ''}`;
+      const { undoActionId } = await recordAuditAndUndo(req, {
         model_name: 'sales_orders',
         action_type: 'UPDATE',
+        undo_action_type: 'UPDATE_RECORD',
         record_id: id,
-        description: 'Updated sales order',
-        changes: changes
+        record_identifier: soLabel,
+        record_label: soLabel,
+        description: `Updated ${soLabel}`,
+        target_table: 'sales_orders',
+        undo_mode: 'SNAPSHOT_RESTORE',
+        before_data: oldRecord,
+        after_data: updatedRecord,
+        changes,
+        action_data: { table_name: 'sales_orders', previous_values: [oldRecord] }
       });
-      res.status(200).json({ success: true, message: 'Sales order updated successfully' });
+      res.status(200).json({ success: true, message: 'Sales order updated successfully', undoActionId });
     } catch (error) {
       res.status(500).json({ success: false, message: 'Server Error', error: error.message });
     }
@@ -128,17 +146,30 @@ const salesOrderController = {
       if (!id) {
         return res.status(400).json({ success: false, message: 'Order ID is required in the body.' });
       }
+      const oldRecord = await SalesOrder.findById(id);
+      if (!oldRecord) {
+        return res.status(404).json({ success: false, message: 'Sales order not found' });
+      }
       const affectedRows = await SalesOrder.delete(id);
       if (affectedRows === 0) {
         return res.status(404).json({ success: false, message: 'Sales order not found' });
       }
-      await logUserActivity(req, {
+      const soLabel = `SO #${oldRecord.order_number || id}${oldRecord.code_user ? ` (${oldRecord.code_user})` : ''}`;
+      const { undoActionId } = await recordAuditAndUndo(req, {
         model_name: 'sales_orders',
         action_type: 'DELETE',
+        undo_action_type: 'DELETE_RECORD',
         record_id: id,
-        description: 'Deleted sales order'
+        record_identifier: soLabel,
+        record_label: soLabel,
+        description: `Deleted ${soLabel}`,
+        target_table: 'sales_orders',
+        undo_mode: 'SNAPSHOT_RESTORE',
+        before_data: oldRecord,
+        changes: buildDeleteSnapshot(oldRecord),
+        action_data: { table_name: 'sales_orders', deleted_records: [oldRecord] }
       });
-      res.status(200).json({ success: true, message: 'Sales order deleted successfully' });
+      res.status(200).json({ success: true, message: 'Sales order deleted successfully', undoActionId });
     } catch (error) {
       res.status(500).json({ success: false, message: 'Server Error', error: error.message });
     }
@@ -154,6 +185,10 @@ const salesOrderController = {
       const failed = [];
       const success = [];
       const created = [];
+      const createdIds = [];
+      const previousValues = [];
+      const afterValues = [];
+      const batchChanges = {};
 
       for (const orderData of orders) {
         const { id, ...fieldsToUpdate } = orderData;
@@ -170,11 +205,15 @@ const salesOrderController = {
             };
             const newOrder = await SalesOrder.create(newOrderData);
             created.push({ id: newOrder.id });
+            createdIds.push(newOrder.id);
             await logUserActivity(req, {
               model_name: 'sales_orders',
               action_type: 'CREATE',
               record_id: newOrder.id,
-              description: 'Created sales order (batch)'
+              record_identifier: `SO #${newOrder.order_number || newOrder.id}`,
+              description: 'Created sales order (batch)',
+              after_data: newOrder,
+              changes: buildCreateSnapshot(newOrder)
             });
           } catch (error) {
             failed.push({ id: null, message: error.message });
@@ -210,19 +249,49 @@ const salesOrderController = {
             failed.push({ id, message: "Sales order not found" });
           } else {
             success.push({ id });
-            // Compare old vs new values and log changes
+            previousValues.push(oldRecord);
+            const updatedRec = (await SalesOrder.findById(id)) || { ...oldRecord, ...mappedData };
+            afterValues.push(updatedRec);
             const changes = compareChanges(oldRecord, mappedData);
-            await logUserActivity(req, {
-              model_name: 'sales_orders',
-              action_type: 'UPDATE',
-              record_id: id,
-              description: 'Updated sales order (batch)',
-              changes: changes
-            });
+            if (changes && Object.keys(changes).length > 0) {
+              batchChanges[oldRecord.code_user || `SO #${id}`] = changes;
+            }
           }
         } catch (error) {
           failed.push({ id, message: error.message });
         }
+      }
+
+      if (createdIds.length > 0) {
+        await UndoAction.recordAction({
+          user_id: req.user?.id,
+          user_name: req.user?.username || req.user?.name,
+          module: 'sales_orders',
+          action_type: 'BATCH_CREATE',
+          record_id: createdIds.join(','),
+          record_identifier: `${createdIds.length} Sales Order(s)`,
+          description: `Batch created ${createdIds.length} sales order(s)`,
+          target_table: 'sales_orders',
+          undo_mode: 'DELETE_INSERTED',
+          action_data: { table_name: 'sales_orders', created_ids: createdIds }
+        });
+      }
+
+      if (previousValues.length > 0) {
+        await recordAuditAndUndo(req, {
+          model_name: 'sales_orders',
+          action_type: 'BATCH_UPDATE',
+          undo_action_type: 'BATCH_EDIT',
+          record_id: previousValues.map((r) => r.id).join(','),
+          record_identifier: `${previousValues.length} Sales Order(s)`,
+          description: `Batch updated ${previousValues.length} sales order(s)`,
+          target_table: 'sales_orders',
+          undo_mode: 'SNAPSHOT_RESTORE',
+          before_data: previousValues,
+          after_data: afterValues,
+          changes: Object.keys(batchChanges).length > 0 ? batchChanges : null,
+          action_data: { table_name: 'sales_orders', previous_values: previousValues }
+        });
       }
 
       res.status(200).json({ success: true, updated: success.length, created: created.length, failed });
@@ -241,21 +310,34 @@ const salesOrderController = {
       }
 
       let deletedCount = 0;
+      const deletedRecords = [];
       for (const id of ids) {
         try {
+          const oldRecord = await SalesOrder.findById(id);
           const affected = await SalesOrder.delete(id);
           if (affected > 0) {
             deletedCount++;
-            await logUserActivity(req, {
-              model_name: 'sales_orders',
-              action_type: 'DELETE',
-              record_id: id,
-              description: 'Deleted sales order (batch)'
-            });
+            if (oldRecord) deletedRecords.push(oldRecord);
           }
         } catch {
           // ignore individual failures or collect for reporting
         }
+      }
+
+      if (deletedRecords.length > 0) {
+        await recordAuditAndUndo(req, {
+          model_name: 'sales_orders',
+          action_type: 'BATCH_DELETE',
+          undo_action_type: 'BATCH_DELETE',
+          record_id: deletedRecords.map((r) => r.id).join(','),
+          record_identifier: `${deletedRecords.length} Sales Order(s)`,
+          description: `Batch deleted ${deletedRecords.length} sales order(s)`,
+          target_table: 'sales_orders',
+          undo_mode: 'SNAPSHOT_RESTORE',
+          before_data: deletedRecords,
+          changes: { deleted_count: { old: deletedRecords.length, new: 0 } },
+          action_data: { table_name: 'sales_orders', deleted_records: deletedRecords }
+        });
       }
 
       res.status(200).json({ success: true, deletedCount });

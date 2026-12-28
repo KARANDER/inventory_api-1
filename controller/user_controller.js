@@ -1,7 +1,8 @@
 const User = require('../model/user_model');
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
-const { logUserActivity } = require('../utils/activityLogger');
+const { logUserActivity, recordAuditAndUndo } = require('../utils/activityLogger');
+const { compareChanges, buildCreateSnapshot, buildDeleteSnapshot, sanitizeRecord } = require('../utils/compareChanges');
 
 const userController = {
   // Get all users
@@ -96,13 +97,22 @@ const userController = {
       // Pass permissions to the create function
       const newUser = await User.create({ user_name: trimmedUsername, email: cleanEmail, password, permissions });
 
-      // Log user creation (if req.user exists, otherwise use created user's info)
+      // Log user creation (if req.user exists)
       if (req.user) {
-        await logUserActivity(req, {
+        const cleanNewUser = sanitizeRecord(newUser);
+        await recordAuditAndUndo(req, {
           model_name: 'users',
           action_type: 'CREATE',
+          undo_action_type: 'CREATE_RECORD',
           record_id: newUser.id,
-          description: `Created user ${trimmedUsername}`
+          record_identifier: trimmedUsername,
+          record_label: trimmedUsername,
+          description: `Created user ${trimmedUsername}`,
+          target_table: 'users',
+          undo_mode: 'DELETE_INSERTED',
+          after_data: cleanNewUser,
+          changes: buildCreateSnapshot({ ...cleanNewUser, permissions }),
+          action_data: { table_name: 'users', created_ids: [newUser.id] }
         });
       }
 
@@ -151,6 +161,8 @@ const userController = {
         });
       }
 
+      const oldPermissions = await User.findPermissionsByUserId(id);
+
       const updateData = {};
       if (user_name !== undefined) updateData.user_name = user_name.trim();
       if (email !== undefined) {
@@ -163,11 +175,36 @@ const userController = {
 
       const updatedUser = await User.update(id, updateData);
 
-      await logUserActivity(req, {
+      const oldUserSnapshot = {
+        user: { id: existingUser.id, user_name: existingUser.user_name, email: existingUser.email },
+        permissions: oldPermissions || []
+      };
+      const newUserSnapshot = {
+        user: { id: updatedUser.id, user_name: updatedUser.user_name, email: updatedUser.email },
+        permissions: permissions !== undefined ? permissions : (oldPermissions || [])
+      };
+      const userChanges = compareChanges(
+        { user_name: existingUser.user_name, email: existingUser.email, permissions: oldPermissions || [] },
+        { user_name: updatedUser.user_name, email: updatedUser.email, permissions: newUserSnapshot.permissions }
+      ) || {};
+      if (password) {
+        userChanges.password = { old: '****', new: 'Updated' };
+      }
+
+      await recordAuditAndUndo(req, {
         model_name: 'users',
         action_type: 'UPDATE',
+        undo_action_type: 'UPDATE_RECORD',
         record_id: id,
-        description: `Updated user ${updatedUser.user_name}`
+        record_identifier: updatedUser.user_name,
+        record_label: updatedUser.user_name,
+        description: `Updated user ${updatedUser.user_name}`,
+        target_table: 'users',
+        undo_mode: 'SNAPSHOT_RESTORE',
+        before_data: oldUserSnapshot,
+        after_data: newUserSnapshot,
+        changes: userChanges,
+        action_data: { table_name: 'users', previous_values: [oldUserSnapshot] }
       });
 
       res.status(200).json({
@@ -223,11 +260,16 @@ const userController = {
         });
       }
 
+      const cleanDeletedUser = sanitizeRecord(existingUser);
       await logUserActivity(req, {
         model_name: 'users',
         action_type: 'DELETE',
         record_id: id,
-        description: `Deleted user ${existingUser.user_name}`
+        record_identifier: existingUser.user_name,
+        record_label: existingUser.user_name,
+        description: `Deleted user ${existingUser.user_name}`,
+        before_data: cleanDeletedUser,
+        changes: buildDeleteSnapshot(cleanDeletedUser)
       });
 
       res.status(200).json({
@@ -283,12 +325,20 @@ const userController = {
         process.env.JWT_SECRET,
       );
 
-      // Log login activity (create a temporary req object for logging)
-      const tempReq = { user: { id: user.id, name: user.user_name } };
+      // Log login activity with client IP preserved from original req
+      const tempReq = {
+        user: { id: user.id, name: user.user_name },
+        headers: req.headers,
+        ip: req.ip,
+        socket: req.socket,
+        connection: req.connection
+      };
       await logUserActivity(tempReq, {
         model_name: 'users',
         action_type: 'LOGIN',
         record_id: user.id,
+        record_identifier: user.user_name,
+        record_label: user.user_name,
         description: `User ${user.user_name} logged in`
       });
 

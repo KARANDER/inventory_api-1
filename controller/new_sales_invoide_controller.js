@@ -1,10 +1,19 @@
 const fs = require('fs');
 const path = require('path');
+const db = require('../config/db');
 const Invoice = require('../model/new_sales_invoice_model');
-const { logUserActivity } = require('../utils/activityLogger');
-const { compareChanges } = require('../utils/compareChanges');
+const { logUserActivity, recordAuditAndUndo } = require('../utils/activityLogger');
+const { compareChanges, compareArrayField, buildCreateSnapshot, buildDeleteSnapshot } = require('../utils/compareChanges');
 const SalesLock = require('../model/sales_lock_model');
 const UndoAction = require('../model/undo_action_model');
+
+const loadFullSalesInvoiceSnapshot = async (id) => {
+  const invoice = await Invoice.findById(id);
+  if (!invoice) return null;
+  const [items] = await db.query('SELECT * FROM invoice_items WHERE invoice_id = ?', [id]);
+  const [cartons] = await db.query('SELECT * FROM shipping_cartons WHERE invoice_id = ?', [id]);
+  return { invoice, items, cartons };
+};
 
 const parseInvoiceRequestBody = (req) => {
   if (req.body && typeof req.body.payload === 'string') {
@@ -46,11 +55,18 @@ const invoiceController = {
       console.log('--- Full Request Body Received in Controller ---');
       console.log(JSON.stringify(invoiceData, null, 2));
       const newInvoice = await Invoice.create(invoiceData);
+      const afterSnapshot = await loadFullSalesInvoiceSnapshot(newInvoice.id);
+      const invLabel = `SI #${invoiceData.invoice_number || newInvoice.id}${invoiceData.customer_id ? ` (${invoiceData.customer_id})` : ''}`;
+
       await logUserActivity(req, {
         model_name: 'invoices',
         action_type: 'CREATE',
         record_id: newInvoice.id,
-        description: `Created invoice ${invoiceData.invoice_number || ''}`
+        record_identifier: invLabel,
+        record_label: invLabel,
+        description: `Created sales invoice ${invoiceData.invoice_number || newInvoice.id}`,
+        after_data: afterSnapshot || newInvoice,
+        changes: buildCreateSnapshot(invoiceData)
       });
 
       const undoActionId = await UndoAction.recordAction({
@@ -59,8 +75,11 @@ const invoiceController = {
         module: 'sales_invoices',
         action_type: 'CREATE_SALES_INVOICE',
         record_id: newInvoice.id,
-        record_identifier: `SI #${invoiceData.invoice_number || newInvoice.id} (${invoiceData.customer_id || ''})`,
+        record_identifier: invLabel,
         description: `Created Sales Invoice #${invoiceData.invoice_number || newInvoice.id}`,
+        target_table: 'invoices',
+        undo_mode: 'CUSTOM_HANDLER',
+        after_data: afterSnapshot || newInvoice,
         action_data: {
           invoice_id: newInvoice.id,
           invoice_number: invoiceData.invoice_number,
@@ -93,11 +112,12 @@ const invoiceController = {
         return res.status(400).json({ success: false, message: 'Invoice ID is required in the body.' });
       }
 
-      // Fetch old record before updating
-      const oldRecord = await Invoice.findById(id);
-      if (!oldRecord) {
+      // Fetch full old snapshot (invoice + items + cartons) before updating
+      const oldSnapshot = await loadFullSalesInvoiceSnapshot(id);
+      if (!oldSnapshot) {
         return res.status(404).json({ success: false, message: 'Invoice not found' });
       }
+      const oldRecord = oldSnapshot.invoice;
 
       if (req.file) {
         invoiceData.attachment_url = `/uploads/${req.file.filename}`;
@@ -116,18 +136,29 @@ const invoiceController = {
       const result = await Invoice.update(id, invoiceData);
 
       if (result.success) {
-        // Compare old vs new values (excluding items array for simplicity)
+        const afterSnapshot = await loadFullSalesInvoiceSnapshot(id);
         const { items, deleted_item_ids, cartons, remove_attachment, ...mainData } = invoiceData;
-        const changes = compareChanges(oldRecord, mainData);
+        const changes = compareChanges(oldRecord, afterSnapshot?.invoice || mainData) || {};
+        const itemDiff = compareArrayField(oldSnapshot.items, afterSnapshot?.items || items || [], 'item_code');
+        if (itemDiff) changes.line_items = itemDiff;
+        const invLabel = `SI #${afterSnapshot?.invoice?.invoice_number || oldRecord.invoice_number || id}${oldRecord.customer_id ? ` (${oldRecord.customer_id})` : ''}`;
 
-        await logUserActivity(req, {
+        const { undoActionId } = await recordAuditAndUndo(req, {
           model_name: 'invoices',
           action_type: 'UPDATE',
+          undo_action_type: 'UPDATE_SALES_INVOICE',
           record_id: id,
-          description: 'Updated invoice',
-          changes: changes
+          record_identifier: invLabel,
+          record_label: invLabel,
+          description: `Updated ${invLabel}`,
+          target_table: 'invoices',
+          undo_mode: 'CUSTOM_HANDLER',
+          before_data: oldSnapshot,
+          after_data: afterSnapshot,
+          changes,
+          action_data: { invoice_id: Number(id) }
         });
-        res.status(200).json({ success: true, message: 'Invoice updated successfully' });
+        res.status(200).json({ success: true, message: 'Invoice updated successfully', undoActionId });
       } else {
         // This case might not be reached if errors are thrown, but it's good practice.
         res.status(404).json({ success: false, message: 'Invoice not found or update failed' });
@@ -144,17 +175,29 @@ const invoiceController = {
       if (!id) {
         return res.status(400).json({ success: false, message: 'Invoice ID is required in the body.' });
       }
+      const oldSnapshot = await loadFullSalesInvoiceSnapshot(id);
       const affectedRows = await Invoice.delete(id);
       if (affectedRows === 0) {
         return res.status(404).json({ success: false, message: 'Invoice not found' });
       }
-      await logUserActivity(req, {
+      const invLabel = oldSnapshot?.invoice
+        ? `SI #${oldSnapshot.invoice.invoice_number || id} (${oldSnapshot.invoice.customer_id || ''})`
+        : `SI #${id}`;
+      const { undoActionId } = await recordAuditAndUndo(req, {
         model_name: 'invoices',
         action_type: 'DELETE',
+        undo_action_type: 'DELETE_SALES_INVOICE',
         record_id: id,
-        description: 'Deleted invoice'
+        record_identifier: invLabel,
+        record_label: invLabel,
+        description: `Deleted ${invLabel}`,
+        target_table: 'invoices',
+        undo_mode: 'CUSTOM_HANDLER',
+        before_data: oldSnapshot,
+        changes: oldSnapshot?.invoice ? buildDeleteSnapshot(oldSnapshot.invoice) : null,
+        action_data: { invoice_id: Number(id) }
       });
-      res.status(200).json({ success: true, message: 'Invoice deleted successfully' });
+      res.status(200).json({ success: true, message: 'Invoice deleted successfully', undoActionId });
     } catch (error) {
       res.status(500).json({ success: false, message: 'Server Error', error: error.message });
     }
@@ -245,14 +288,26 @@ const invoiceController = {
 
       for (const id of ids) {
         try {
+          const oldSnapshot = await loadFullSalesInvoiceSnapshot(id);
           const affected = await Invoice.delete(id);
           if (affected > 0) {
             deletedCount++;
-            await logUserActivity(req, {
+            const invLabel = oldSnapshot?.invoice
+              ? `SI #${oldSnapshot.invoice.invoice_number || id} (${oldSnapshot.invoice.customer_id || ''})`
+              : `SI #${id}`;
+            await recordAuditAndUndo(req, {
               model_name: 'invoices',
               action_type: 'DELETE',
+              undo_action_type: 'DELETE_SALES_INVOICE',
               record_id: id,
-              description: 'Deleted invoice (batch)'
+              record_identifier: invLabel,
+              record_label: invLabel,
+              description: `Deleted ${invLabel} (batch)`,
+              target_table: 'invoices',
+              undo_mode: 'CUSTOM_HANDLER',
+              before_data: oldSnapshot,
+              changes: oldSnapshot?.invoice ? buildDeleteSnapshot(oldSnapshot.invoice) : null,
+              action_data: { invoice_id: Number(id) }
             });
           } else {
             failed.push({ id, message: 'Invoice not found' });

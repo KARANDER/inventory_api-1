@@ -1,7 +1,8 @@
 // controller/employee_weekly_salary_controller.js
 
+const db = require('../config/db');
 const EmployeeWeeklySalaryModel = require('../model/employee_weekly_salary_model');
-const { logUserActivity } = require('../utils/activityLogger');
+const { recordAuditAndUndo } = require('../utils/activityLogger');
 
 const employeeWeeklySalaryController = {
 
@@ -53,20 +54,32 @@ const employeeWeeklySalaryController = {
                 }
             }
 
-            const result = await EmployeeWeeklySalaryModel.bulkSaveWeeklySalary(employees);
+            const weekStart = EmployeeWeeklySalaryModel.getCurrentWeekStart();
+            const [beforeRows] = await db.query('SELECT * FROM employee_weekly_salary WHERE week_start_date = ?', [weekStart]);
 
-            // Log activity
-            await logUserActivity(req, {
+            const result = await EmployeeWeeklySalaryModel.bulkSaveWeeklySalary(employees);
+            const [afterRows] = await db.query('SELECT * FROM employee_weekly_salary WHERE week_start_date = ?', [result.week_start_date || weekStart]);
+
+            const { undoActionId } = await recordAuditAndUndo(req, {
                 model_name: 'employee_weekly_salary',
-                action_type: 'BULK_UPDATE',
-                record_id: null,
-                description: `Bulk updated weekly salary for ${employees.length} employees (Week: ${result.week_start_date})`
+                action_type: 'BATCH_UPDATE',
+                undo_action_type: beforeRows.length > 0 ? 'BATCH_EDIT' : null,
+                record_id: result.week_start_date || weekStart,
+                record_identifier: `Week ${result.week_start_date || weekStart} (${employees.length} employees)`,
+                description: `Bulk updated weekly salary for ${employees.length} employees (Week: ${result.week_start_date})`,
+                target_table: 'employee_weekly_salary',
+                undo_mode: 'SNAPSHOT_RESTORE',
+                before_data: beforeRows,
+                after_data: afterRows,
+                changes: { employees_updated: { old: beforeRows.length, new: employees.length }, week: result.week_start_date },
+                action_data: { table_name: 'employee_weekly_salary', previous_values: beforeRows }
             });
 
             res.status(200).json({
                 success: true,
                 message: `Successfully saved salary data for ${employees.length} employees`,
-                data: result
+                data: result,
+                undoActionId
             });
         } catch (error) {
             console.error('Error in bulkSaveWeeklySalary:', error);

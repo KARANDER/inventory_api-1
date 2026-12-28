@@ -1,5 +1,7 @@
+const db = require('../config/db');
 const JournalEntryTypeModel = require('../model/journal_entry_type_model');
-const { logUserActivity } = require('../utils/activityLogger');
+const { logUserActivity, recordAuditAndUndo } = require('../utils/activityLogger');
+const { compareChanges, buildCreateSnapshot, buildDeleteSnapshot } = require('../utils/compareChanges');
 
 const journalEntryTypeController = {
     // Create new journal entry type
@@ -26,17 +28,26 @@ const journalEntryTypeController = {
 
             const newType = await JournalEntryTypeModel.create(typeData);
 
-            await logUserActivity(req, {
+            const { undoActionId } = await recordAuditAndUndo(req, {
                 model_name: 'journal_entry_types',
                 action_type: 'CREATE',
+                undo_action_type: 'CREATE_RECORD',
                 record_id: newType.id,
-                description: `Created journal entry type: ${name}`
+                record_identifier: name,
+                record_label: name,
+                description: `Created journal entry type: ${name}`,
+                target_table: 'journal_entry_types',
+                undo_mode: 'DELETE_INSERTED',
+                after_data: newType,
+                changes: buildCreateSnapshot(newType),
+                action_data: { table_name: 'journal_entry_types', created_ids: [newType.id] }
             });
 
             res.status(201).json({
                 success: true,
                 message: 'Journal entry type created successfully',
-                data: newType
+                data: newType,
+                undoActionId
             });
         } catch (error) {
             console.error('Error in create journal entry type:', error);
@@ -124,6 +135,9 @@ const journalEntryTypeController = {
                 return res.status(403).json({ success: false, message: 'You do not have access to this journal entry type' });
             }
 
+            const [oldRows] = await db.query('SELECT * FROM journal_entry_types WHERE id = ? LIMIT 1', [id]);
+            const oldRecord = oldRows[0] || null;
+
             const updateData = {};
             if (name !== undefined) updateData.name = name.trim();
             if (description !== undefined) updateData.description = description?.trim() || null;
@@ -134,17 +148,27 @@ const journalEntryTypeController = {
                 return res.status(404).json({ success: false, message: 'Journal entry type not found' });
             }
 
-            await logUserActivity(req, {
+            const { undoActionId } = await recordAuditAndUndo(req, {
                 model_name: 'journal_entry_types',
                 action_type: 'UPDATE',
+                undo_action_type: oldRecord ? 'UPDATE_RECORD' : null,
                 record_id: id,
-                description: 'Updated journal entry type'
+                record_identifier: updatedType.name,
+                record_label: updatedType.name,
+                description: `Updated journal entry type ${updatedType.name}`,
+                target_table: 'journal_entry_types',
+                undo_mode: 'SNAPSHOT_RESTORE',
+                before_data: oldRecord,
+                after_data: updatedType,
+                changes: oldRecord ? compareChanges(oldRecord, updatedType) : null,
+                action_data: oldRecord ? { table_name: 'journal_entry_types', previous_values: [oldRecord] } : null
             });
 
             res.status(200).json({
                 success: true,
                 message: 'Journal entry type updated successfully',
-                data: updatedType
+                data: updatedType,
+                undoActionId
             });
         } catch (error) {
             console.error('Error in update journal entry type:', error);
@@ -254,20 +278,30 @@ const journalEntryTypeController = {
                 return res.status(403).json({ success: false, message: 'You do not have access to this journal entry type' });
             }
 
+            const [oldRows] = await db.query('SELECT * FROM journal_entry_types WHERE id = ? LIMIT 1', [id]);
+            const oldRecord = oldRows[0] || null;
+
             const deleted = await JournalEntryTypeModel.delete(id);
 
             if (!deleted) {
                 return res.status(404).json({ success: false, message: 'Journal entry type not found' });
             }
 
-            await logUserActivity(req, {
+            const { undoActionId } = await recordAuditAndUndo(req, {
                 model_name: 'journal_entry_types',
                 action_type: 'DELETE',
+                undo_action_type: oldRecord ? 'DELETE_RECORD' : null,
                 record_id: id,
-                description: 'Deleted journal entry type'
+                record_identifier: oldRecord?.name || `Type #${id}`,
+                description: `Deleted journal entry type ${oldRecord?.name || id}`,
+                target_table: 'journal_entry_types',
+                undo_mode: 'SNAPSHOT_RESTORE',
+                before_data: oldRecord,
+                changes: oldRecord ? buildDeleteSnapshot(oldRecord) : null,
+                action_data: oldRecord ? { table_name: 'journal_entry_types', deleted_records: [oldRecord] } : null
             });
 
-            res.status(200).json({ success: true, message: 'Journal entry type deleted successfully' });
+            res.status(200).json({ success: true, message: 'Journal entry type deleted successfully', undoActionId });
         } catch (error) {
             console.error('Error in delete journal entry type:', error);
 

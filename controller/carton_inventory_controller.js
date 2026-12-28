@@ -1,5 +1,7 @@
 const CartonInventory = require('../model/carton_inventory_model');
-const { logUserActivity } = require('../utils/activityLogger');
+const { logUserActivity, recordAuditAndUndo } = require('../utils/activityLogger');
+const { compareChanges, buildCreateSnapshot, buildDeleteSnapshot } = require('../utils/compareChanges');
+const UndoAction = require('../model/undo_action_model');
 
 const cartonInventoryController = {
   /**
@@ -16,13 +18,21 @@ const cartonInventoryController = {
       }
 
       const newCarton = await CartonInventory.create({ carton_name, carton_quantity, ctn_wt, created_by });
-      await logUserActivity(req, {
+      const { undoActionId } = await recordAuditAndUndo(req, {
         model_name: 'carton_inventory',
         action_type: 'CREATE',
+        undo_action_type: 'CREATE_RECORD',
         record_id: newCarton.id,
-        description: `Created carton ${carton_name}`
+        record_identifier: carton_name,
+        record_label: carton_name,
+        description: `Created carton ${carton_name}`,
+        target_table: 'carton_inventory',
+        undo_mode: 'DELETE_INSERTED',
+        after_data: newCarton,
+        changes: buildCreateSnapshot(newCarton),
+        action_data: { table_name: 'carton_inventory', created_ids: [newCarton.id] }
       });
-      res.status(201).json({ success: true, message: 'Carton added successfully!', data: newCarton });
+      res.status(201).json({ success: true, message: 'Carton added successfully!', data: newCarton, undoActionId });
 
     } catch (error) {
       // Handle unique constraint violation for 'carton_name'
@@ -56,18 +66,33 @@ const cartonInventoryController = {
         return res.status(400).json({ success: false, message: 'Carton ID is required.' });
       }
 
+      const oldRecord = await CartonInventory.findById(id);
+      if (!oldRecord) {
+        return res.status(404).json({ success: false, message: 'Carton not found.' });
+      }
+
       const affectedRows = await CartonInventory.update(id, { carton_name, carton_quantity, ctn_wt });
       if (affectedRows === 0) {
         return res.status(404).json({ success: false, message: 'Carton not found.' });
       }
 
-      await logUserActivity(req, {
+      const updatedRecord = (await CartonInventory.findById(id)) || { id, carton_name, carton_quantity, ctn_wt };
+      const { undoActionId } = await recordAuditAndUndo(req, {
         model_name: 'carton_inventory',
         action_type: 'UPDATE',
+        undo_action_type: 'UPDATE_RECORD',
         record_id: id,
-        description: `Updated carton ${carton_name}`
+        record_identifier: carton_name || oldRecord.carton_name,
+        record_label: carton_name || oldRecord.carton_name,
+        description: `Updated carton ${carton_name || oldRecord.carton_name}`,
+        target_table: 'carton_inventory',
+        undo_mode: 'SNAPSHOT_RESTORE',
+        before_data: oldRecord,
+        after_data: updatedRecord,
+        changes: compareChanges(oldRecord, updatedRecord),
+        action_data: { table_name: 'carton_inventory', previous_values: [oldRecord] }
       });
-      res.status(200).json({ success: true, message: 'Carton updated successfully.' });
+      res.status(200).json({ success: true, message: 'Carton updated successfully.', undoActionId });
     } catch (error) {
       res.status(500).json({ success: false, message: 'Server Error', error: error.message });
     }
@@ -80,18 +105,31 @@ const cartonInventoryController = {
         return res.status(400).json({ success: false, message: 'Carton ID is required.' });
       }
 
+      const oldRecord = await CartonInventory.findById(id);
+      if (!oldRecord) {
+        return res.status(404).json({ success: false, message: 'Carton not found.' });
+      }
+
       const affectedRows = await CartonInventory.delete(id);
       if (affectedRows === 0) {
         return res.status(404).json({ success: false, message: 'Carton not found.' });
       }
 
-      await logUserActivity(req, {
+      const { undoActionId } = await recordAuditAndUndo(req, {
         model_name: 'carton_inventory',
         action_type: 'DELETE',
+        undo_action_type: 'DELETE_RECORD',
         record_id: id,
-        description: 'Deleted carton'
+        record_identifier: oldRecord.carton_name || `Carton #${id}`,
+        record_label: oldRecord.carton_name || `Carton #${id}`,
+        description: `Deleted carton ${oldRecord.carton_name || id}`,
+        target_table: 'carton_inventory',
+        undo_mode: 'SNAPSHOT_RESTORE',
+        before_data: oldRecord,
+        changes: buildDeleteSnapshot(oldRecord),
+        action_data: { table_name: 'carton_inventory', deleted_records: [oldRecord] }
       });
-      res.status(200).json({ success: true, message: 'Carton deleted successfully.' });
+      res.status(200).json({ success: true, message: 'Carton deleted successfully.', undoActionId });
     } catch (error) {
       res.status(500).json({ success: false, message: 'Server Error', error: error.message });
     }
@@ -107,6 +145,10 @@ const cartonInventoryController = {
       const failed = [];
       const success = [];
       const created = [];
+      const createdIds = [];
+      const previousValues = [];
+      const afterValues = [];
+      const batchChanges = {};
 
       for (const itemData of items) {
         const { id, carton_name, carton_quantity, ctn_wt } = itemData;
@@ -117,11 +159,15 @@ const cartonInventoryController = {
             const created_by = req.user.id;
             const newCarton = await CartonInventory.create({ carton_name, carton_quantity, ctn_wt, created_by });
             created.push({ id: newCarton.id });
+            createdIds.push(newCarton.id);
             await logUserActivity(req, {
               model_name: 'carton_inventory',
               action_type: 'CREATE',
               record_id: newCarton.id,
-              description: `Created carton (batch) ${carton_name || ''}`
+              record_identifier: carton_name,
+              description: `Created carton (batch) ${carton_name || ''}`,
+              after_data: newCarton,
+              changes: buildCreateSnapshot(newCarton)
             });
           } catch (error) {
             failed.push({ id: null, message: error.message });
@@ -140,16 +186,49 @@ const cartonInventoryController = {
             failed.push({ id, message: 'Carton not found' });
           } else {
             success.push({ id });
-            await logUserActivity(req, {
-              model_name: 'carton_inventory',
-              action_type: 'UPDATE',
-              record_id: id,
-              description: `Updated carton (batch) ${carton_name || ''}`
-            });
+            previousValues.push(oldRecord);
+            const updatedRec = (await CartonInventory.findById(id)) || { id, carton_name, carton_quantity, ctn_wt };
+            afterValues.push(updatedRec);
+            const diff = compareChanges(oldRecord, updatedRec);
+            if (diff && Object.keys(diff).length > 0) {
+              batchChanges[oldRecord.carton_name || `Carton #${id}`] = diff;
+            }
           }
         } catch (error) {
           failed.push({ id, message: error.message });
         }
+      }
+
+      if (createdIds.length > 0) {
+        await UndoAction.recordAction({
+          user_id: req.user?.id,
+          user_name: req.user?.username || req.user?.name,
+          module: 'carton_inventory',
+          action_type: 'BATCH_CREATE',
+          record_id: createdIds.join(','),
+          record_identifier: `${createdIds.length} Carton(s)`,
+          description: `Batch created ${createdIds.length} carton(s)`,
+          target_table: 'carton_inventory',
+          undo_mode: 'DELETE_INSERTED',
+          action_data: { table_name: 'carton_inventory', created_ids: createdIds }
+        });
+      }
+
+      if (previousValues.length > 0) {
+        await recordAuditAndUndo(req, {
+          model_name: 'carton_inventory',
+          action_type: 'BATCH_UPDATE',
+          undo_action_type: 'BATCH_EDIT',
+          record_id: previousValues.map((r) => r.id).join(','),
+          record_identifier: `${previousValues.length} Carton(s)`,
+          description: `Batch updated ${previousValues.length} carton(s)`,
+          target_table: 'carton_inventory',
+          undo_mode: 'SNAPSHOT_RESTORE',
+          before_data: previousValues,
+          after_data: afterValues,
+          changes: Object.keys(batchChanges).length > 0 ? batchChanges : null,
+          action_data: { table_name: 'carton_inventory', previous_values: previousValues }
+        });
       }
 
       res.status(200).json({ success: true, updated: success.length, created: created.length, failed });
@@ -167,24 +246,37 @@ const cartonInventoryController = {
 
       let deletedCount = 0;
       const failed = [];
+      const deletedRecords = [];
 
       for (const id of ids) {
         try {
+          const oldRecord = await CartonInventory.findById(id);
           const affected = await CartonInventory.delete(id);
           if (affected > 0) {
             deletedCount++;
-            await logUserActivity(req, {
-              model_name: 'carton_inventory',
-              action_type: 'DELETE',
-              record_id: id,
-              description: 'Deleted carton (batch)'
-            });
+            if (oldRecord) deletedRecords.push(oldRecord);
           } else {
             failed.push({ id, message: 'Carton not found' });
           }
         } catch (error) {
           failed.push({ id, message: error.message });
         }
+      }
+
+      if (deletedRecords.length > 0) {
+        await recordAuditAndUndo(req, {
+          model_name: 'carton_inventory',
+          action_type: 'BATCH_DELETE',
+          undo_action_type: 'BATCH_DELETE',
+          record_id: deletedRecords.map((r) => r.id).join(','),
+          record_identifier: `${deletedRecords.length} Carton(s)`,
+          description: `Batch deleted ${deletedRecords.length} carton(s)`,
+          target_table: 'carton_inventory',
+          undo_mode: 'SNAPSHOT_RESTORE',
+          before_data: deletedRecords,
+          changes: { deleted_count: { old: deletedRecords.length, new: 0 } },
+          action_data: { table_name: 'carton_inventory', deleted_records: deletedRecords }
+        });
       }
 
       res.status(200).json({ success: true, deletedCount, failed });

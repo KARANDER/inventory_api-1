@@ -2,6 +2,7 @@ const { exec } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
+const { logUserActivity } = require('../utils/activityLogger');
 
 const backupController = {
     /**
@@ -67,6 +68,15 @@ const backupController = {
                         message: 'Backup file was not created'
                     });
                 }
+
+                // Log backup activity
+                logUserActivity(req, {
+                    model_name: 'backups',
+                    action_type: 'BACKUP',
+                    record_identifier: backupFileName,
+                    record_label: backupFileName,
+                    description: `Created and downloaded DB backup ${backupFileName}`
+                }).catch(() => {});
 
                 // Send file as download
                 res.download(backupPath, backupFileName, (err) => {
@@ -198,6 +208,14 @@ const backupController = {
 
             fs.unlinkSync(backupPath);
 
+            await logUserActivity(req, {
+                model_name: 'backups',
+                action_type: 'DELETE',
+                record_identifier: filename,
+                record_label: filename,
+                description: `Deleted backup file ${filename}`
+            });
+
             res.status(200).json({
                 success: true,
                 message: 'Backup deleted successfully'
@@ -267,7 +285,7 @@ const backupController = {
 
                 const importCommand = `${baseCmd} ${dbName} < "${backupPath}"`;
 
-                exec(importCommand, execOptions, (error, stdout, stderr) => {
+                exec(importCommand, execOptions, async (error, stdout, stderr) => {
                     if (error) {
                         console.error('Import error:', error);
                         console.error('stderr:', stderr);
@@ -276,6 +294,18 @@ const backupController = {
                             message: 'Failed to import backup',
                             error: error.message
                         });
+                    }
+
+                    try {
+                        await logUserActivity(req, {
+                            model_name: 'backups',
+                            action_type: 'RESTORE',
+                            record_identifier: req.file.originalname || req.file.filename,
+                            record_label: req.file.originalname || req.file.filename,
+                            description: `Restored database from backup ${req.file.originalname || req.file.filename}`
+                        });
+                    } catch (logErr) {
+                        console.warn('Restore activity log skipped:', logErr.message);
                     }
 
                     return res.status(200).json({

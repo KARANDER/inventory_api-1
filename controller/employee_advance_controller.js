@@ -1,7 +1,8 @@
 // controller/employee_advance_controller.js
 
 const EmployeeModel = require('../model/employee_model');
-const { logUserActivity } = require('../utils/activityLogger');
+const { logUserActivity, recordAuditAndUndo } = require('../utils/activityLogger');
+const { buildCreateSnapshot } = require('../utils/compareChanges');
 
 const employeeAdvanceController = {
 
@@ -49,18 +50,26 @@ const employeeAdvanceController = {
 
       const newAdvance = await EmployeeModel.createAdvancePayment(advanceData);
 
-      // Log activity
-      await logUserActivity(req, {
+      // Log activity + undo
+      const { undoActionId } = await recordAuditAndUndo(req, {
         model_name: 'employee_advances',
         action_type: 'CREATE',
+        undo_action_type: 'CREATE_RECORD',
         record_id: newAdvance.id,
-        description: `Created advance payment of ₹${amount} for employee: ${employee.name}`
+        record_identifier: `Advance #${newAdvance.id} (${employee.name}: ₹${amount})`,
+        description: `Created advance payment of ₹${amount} for employee: ${employee.name}`,
+        target_table: 'employee_advances',
+        undo_mode: 'DELETE_INSERTED',
+        after_data: newAdvance,
+        changes: buildCreateSnapshot(newAdvance),
+        action_data: { table_name: 'employee_advances', created_ids: [newAdvance.id] }
       });
 
       res.status(201).json({
         success: true,
         message: 'Advance payment created successfully',
-        data: newAdvance
+        data: newAdvance,
+        undoActionId
       });
     } catch (error) {
       console.error('Error in createAdvance:', error);
@@ -223,7 +232,10 @@ const employeeAdvanceController = {
         model_name: 'employee_advance_repayments',
         action_type: 'CREATE',
         record_id: result.repayment_id,
-        description: `Added repayment of ₹${amount} for employee: ${employee.name}`
+        record_identifier: `Repayment (${employee.name}: ₹${amount})`,
+        description: `Added repayment of ₹${amount} for employee: ${employee.name}`,
+        after_data: { employee_id, amount: parseFloat(amount), date, notes },
+        changes: buildCreateSnapshot({ employee_id, employee_name: employee.name, amount: parseFloat(amount), date, notes })
       });
 
       // Get updated summary

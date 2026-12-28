@@ -1,5 +1,5 @@
 const SalesLock = require('../model/sales_lock_model');
-const { logUserActivity } = require('../utils/activityLogger');
+const { recordAuditAndUndo } = require('../utils/activityLogger');
 const db = require('../config/db');
 
 const salesLockController = {
@@ -66,6 +66,7 @@ const salesLockController = {
 
             // Special handling for "all" - lock/unlock ALL modules
             if (module_name === 'all') {
+                const beforeStatuses = await SalesLock.getAllStatuses();
                 // Update ALL modules including "all" itself
                 const query = `
           UPDATE sales_lock 
@@ -75,16 +76,23 @@ const salesLockController = {
         `;
                 await db.query(query, [is_locked, userId]);
 
-                // Log activity
-                await logUserActivity(req, {
-                    model_name: 'sales_lock',
-                    action_type: 'UPDATE',
-                    record_id: null,
-                    description: `${is_locked ? 'Locked' : 'Unlocked'} all modules`
-                });
-
-                // Return all updated statuses
                 const allStatuses = await SalesLock.getAllStatuses();
+
+                await recordAuditAndUndo(req, {
+                    model_name: 'sales_lock',
+                    action_type: is_locked ? 'LOCK' : 'UNLOCK',
+                    undo_action_type: 'UPDATE_RECORD',
+                    record_id: 'all',
+                    record_identifier: 'All Modules',
+                    record_label: 'All Modules',
+                    description: `${is_locked ? 'Locked' : 'Unlocked'} all modules`,
+                    target_table: 'sales_lock',
+                    undo_mode: 'SNAPSHOT_RESTORE',
+                    before_data: beforeStatuses,
+                    after_data: allStatuses,
+                    changes: { all_modules: { old: beforeStatuses.map(s => `${s.module_name}:${s.is_locked ? 1 : 0}`).join(','), new: is_locked ? 'locked' : 'unlocked' } },
+                    action_data: { table_name: 'sales_lock', previous_values: beforeStatuses }
+                });
 
                 return res.status(200).json({
                     success: true,
@@ -94,14 +102,23 @@ const salesLockController = {
             }
 
             // Normal single module toggle
+            const beforeStatus = await SalesLock.getStatus(module_name);
             const updatedStatus = await SalesLock.toggleLock(userId, module_name, is_locked);
 
-            // Log activity
-            await logUserActivity(req, {
+            await recordAuditAndUndo(req, {
                 model_name: 'sales_lock',
-                action_type: 'UPDATE',
+                action_type: is_locked ? 'LOCK' : 'UNLOCK',
+                undo_action_type: 'UPDATE_RECORD',
                 record_id: updatedStatus.id,
-                description: `${is_locked ? 'Locked' : 'Unlocked'} ${module_name} module`
+                record_identifier: module_name,
+                record_label: updatedStatus.display_name || module_name,
+                description: `${is_locked ? 'Locked' : 'Unlocked'} ${module_name} module`,
+                target_table: 'sales_lock',
+                undo_mode: 'SNAPSHOT_RESTORE',
+                before_data: beforeStatus ? [beforeStatus] : [{ module_name, is_locked: !is_locked }],
+                after_data: [updatedStatus],
+                changes: { is_locked: { old: Boolean(beforeStatus?.is_locked), new: Boolean(is_locked) } },
+                action_data: { table_name: 'sales_lock', previous_values: beforeStatus ? [beforeStatus] : [{ module_name, is_locked: !is_locked }] }
             });
 
             res.status(200).json({

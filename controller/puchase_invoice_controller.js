@@ -1,8 +1,15 @@
 const PurchaseInvoice = require('../model/purchase_invoice_model');
-const { logUserActivity } = require('../utils/activityLogger');
-const { compareChanges } = require('../utils/compareChanges');
+const { logUserActivity, recordAuditAndUndo } = require('../utils/activityLogger');
+const { compareChanges, compareArrayField, buildCreateSnapshot, buildDeleteSnapshot } = require('../utils/compareChanges');
 const SalesLock = require('../model/sales_lock_model');
 const UndoAction = require('../model/undo_action_model');
+
+const loadFullPurchaseSnapshot = async (id) => {
+  const invoice = await PurchaseInvoice.findById(id);
+  if (!invoice) return null;
+  const items = await PurchaseInvoice.findItemsByInvoiceId(id);
+  return { invoice, items };
+};
 
 // Helper function to process invoice items with new calculation logic
 const processInvoiceItems = (items = [], isPcsMode = false) => {
@@ -153,11 +160,18 @@ const purchaseInvoiceController = {
         user_code,
         total_amount
       );
+      const afterSnapshot = await loadFullPurchaseSnapshot(newInvoice.id);
+      const piLabel = `PI #${invoiceData.invoice_number || newInvoice.id}${invoiceData.user ? ` (${invoiceData.user})` : ''}`;
+
       await logUserActivity(req, {
         model_name: 'purchase_invoices',
         action_type: 'CREATE',
         record_id: newInvoice.id,
-        description: `Created purchase invoice ${invoiceData.invoice_number || ''}`
+        record_identifier: piLabel,
+        record_label: piLabel,
+        description: `Created purchase invoice ${invoiceData.invoice_number || newInvoice.id}`,
+        after_data: afterSnapshot || newInvoice,
+        changes: buildCreateSnapshot(invoiceData)
       });
 
       const undoActionId = await UndoAction.recordAction({
@@ -166,8 +180,11 @@ const purchaseInvoiceController = {
         module: 'purchase_invoices',
         action_type: 'CREATE_PURCHASE_INVOICE',
         record_id: newInvoice.id,
-        record_identifier: `PI #${invoiceData.invoice_number || newInvoice.id} (${invoiceData.user || ''})`,
+        record_identifier: piLabel,
         description: `Created Purchase Invoice #${invoiceData.invoice_number || newInvoice.id}`,
+        target_table: 'purchase_invoices',
+        undo_mode: 'CUSTOM_HANDLER',
+        after_data: afterSnapshot || newInvoice,
         action_data: {
           invoice_id: newInvoice.id,
           invoice_number: invoiceData.invoice_number,
@@ -221,11 +238,12 @@ const purchaseInvoiceController = {
         invoiceData.due_date = invoiceData.issue_date || new Date().toISOString().split('T')[0];
       }
 
-      // Fetch old record before updating
-      const oldRecord = await PurchaseInvoice.findById(id);
-      if (!oldRecord) {
+      // Fetch full old snapshot (header + line items) before updating
+      const oldSnapshot = await loadFullPurchaseSnapshot(id);
+      if (!oldSnapshot) {
         return res.status(404).json({ success: false, message: 'Purchase invoice not found' });
       }
+      const oldRecord = oldSnapshot.invoice;
 
       // Process items to add calculated fields before sending to the model
       const isPcsMode =
@@ -246,17 +264,29 @@ const purchaseInvoiceController = {
         deleted_item_ids // Pass the new array to the model
       );
 
-      // Compare old vs new values and log changes (excluding line_items)
-      const changes = compareChanges(oldRecord, invoiceData);
-      await logUserActivity(req, {
+      const afterSnapshot = await loadFullPurchaseSnapshot(id);
+      const changes = compareChanges(oldRecord, afterSnapshot?.invoice || invoiceData) || {};
+      const itemDiff = compareArrayField(oldSnapshot.items, afterSnapshot?.items || processedItems || [], 'code');
+      if (itemDiff) changes.line_items = itemDiff;
+      const piLabel = `PI #${afterSnapshot?.invoice?.invoice_number || oldRecord.invoice_number || id}${oldRecord.user ? ` (${oldRecord.user})` : ''}`;
+
+      const { undoActionId } = await recordAuditAndUndo(req, {
         model_name: 'purchase_invoices',
         action_type: 'UPDATE',
+        undo_action_type: 'UPDATE_PURCHASE_INVOICE',
         record_id: id,
-        description: 'Updated purchase invoice',
-        changes: changes
+        record_identifier: piLabel,
+        record_label: piLabel,
+        description: `Updated ${piLabel}`,
+        target_table: 'purchase_invoices',
+        undo_mode: 'CUSTOM_HANDLER',
+        before_data: oldSnapshot,
+        after_data: afterSnapshot,
+        changes,
+        action_data: { invoice_id: Number(id) }
       });
 
-      res.status(200).json({ success: true, message: 'Invoice updated successfully', data: updatedInvoice });
+      res.status(200).json({ success: true, message: 'Invoice updated successfully', data: updatedInvoice, undoActionId });
     } catch (error) {
       console.error('Update Invoice Error:', error);
       res.status(500).json({ success: false, message: 'Failed to update invoice', error: error.message });
@@ -269,14 +299,26 @@ const purchaseInvoiceController = {
       if (!id) {
         return res.status(400).json({ success: false, message: 'Invoice ID is required.' });
       }
+      const oldSnapshot = await loadFullPurchaseSnapshot(id);
       await PurchaseInvoice.deleteInvoice(id);
-      await logUserActivity(req, {
+      const piLabel = oldSnapshot?.invoice
+        ? `PI #${oldSnapshot.invoice.invoice_number || id} (${oldSnapshot.invoice.user || ''})`
+        : `PI #${id}`;
+      const { undoActionId } = await recordAuditAndUndo(req, {
         model_name: 'purchase_invoices',
         action_type: 'DELETE',
+        undo_action_type: 'DELETE_PURCHASE_INVOICE',
         record_id: id,
-        description: 'Deleted purchase invoice'
+        record_identifier: piLabel,
+        record_label: piLabel,
+        description: `Deleted ${piLabel}`,
+        target_table: 'purchase_invoices',
+        undo_mode: 'CUSTOM_HANDLER',
+        before_data: oldSnapshot,
+        changes: oldSnapshot?.invoice ? buildDeleteSnapshot(oldSnapshot.invoice) : null,
+        action_data: { invoice_id: Number(id) }
       });
-      res.status(200).json({ success: true, message: 'Invoice deleted successfully' });
+      res.status(200).json({ success: true, message: 'Invoice deleted successfully', undoActionId });
     } catch (error) {
       console.error('Error deleting invoice:', error);
       res.status(500).json({ success: false, message: 'Failed to delete invoice', error: error.message });
@@ -392,13 +434,25 @@ const purchaseInvoiceController = {
 
       for (const id of ids) {
         try {
+          const oldSnapshot = await loadFullPurchaseSnapshot(id);
           await PurchaseInvoice.deleteInvoice(id);
           deletedCount++;
-          await logUserActivity(req, {
+          const piLabel = oldSnapshot?.invoice
+            ? `PI #${oldSnapshot.invoice.invoice_number || id} (${oldSnapshot.invoice.user || ''})`
+            : `PI #${id}`;
+          await recordAuditAndUndo(req, {
             model_name: 'purchase_invoices',
             action_type: 'DELETE',
+            undo_action_type: 'DELETE_PURCHASE_INVOICE',
             record_id: id,
-            description: 'Deleted purchase invoice (batch)'
+            record_identifier: piLabel,
+            record_label: piLabel,
+            description: `Deleted ${piLabel} (batch)`,
+            target_table: 'purchase_invoices',
+            undo_mode: 'CUSTOM_HANDLER',
+            before_data: oldSnapshot,
+            changes: oldSnapshot?.invoice ? buildDeleteSnapshot(oldSnapshot.invoice) : null,
+            action_data: { invoice_id: Number(id) }
           });
         } catch (error) {
           failed.push({ id, message: error.message });

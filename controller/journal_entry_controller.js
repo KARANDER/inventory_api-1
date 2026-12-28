@@ -1,6 +1,8 @@
+const db = require('../config/db');
 const JournalEntryModel = require('../model/journal_entry_model');
 const JournalEntryTypeModel = require('../model/journal_entry_type_model');
-const { logUserActivity } = require('../utils/activityLogger');
+const { recordAuditAndUndo } = require('../utils/activityLogger');
+const { compareChanges, buildCreateSnapshot, buildDeleteSnapshot } = require('../utils/compareChanges');
 const SalesLock = require('../model/sales_lock_model');
 
 const journalEntryController = {
@@ -66,15 +68,24 @@ const journalEntryController = {
       };
 
       const newEntry = await JournalEntryModel.create(entryData);
+      const [rawAfterRows] = await db.query('SELECT * FROM journal_entries WHERE id = ? LIMIT 1', [newEntry.id]);
+      const rawAfter = rawAfterRows[0] || newEntry;
 
-      await logUserActivity(req, {
+      const { undoActionId } = await recordAuditAndUndo(req, {
         model_name: 'journal_entries',
         action_type: 'CREATE',
+        undo_action_type: 'CREATE_RECORD',
         record_id: newEntry.id,
-        description: `Created ${type} entry for ${customer_name}: ₹${amount}`
+        record_identifier: `${type}: ${customer_name} (₹${amount})`,
+        description: `Created ${type} entry for ${customer_name}: ₹${amount}`,
+        target_table: 'journal_entries',
+        undo_mode: 'DELETE_INSERTED',
+        after_data: rawAfter,
+        changes: buildCreateSnapshot(rawAfter),
+        action_data: { table_name: 'journal_entries', created_ids: [newEntry.id] }
       });
 
-      res.status(201).json({ success: true, message: 'Journal entry created successfully', data: newEntry });
+      res.status(201).json({ success: true, message: 'Journal entry created successfully', data: newEntry, undoActionId });
     } catch (error) {
       console.error('Error in create journal entry:', error);
       res.status(500).json({ success: false, message: 'Server Error', error: error.message });
@@ -227,20 +238,34 @@ const journalEntryController = {
       if (note_4 !== undefined) updateData.note_4 = note_4 || null;
       if (attachment !== undefined) updateData.attachment = attachment;
 
+      const [rawBeforeRows] = await db.query('SELECT * FROM journal_entries WHERE id = ? LIMIT 1', [id]);
+      const rawBefore = rawBeforeRows[0] || null;
+
       const updatedEntry = await JournalEntryModel.update(id, updateData);
 
       if (!updatedEntry) {
         return res.status(404).json({ success: false, message: 'Journal entry not found' });
       }
 
-      await logUserActivity(req, {
+      const [rawAfterRows] = await db.query('SELECT * FROM journal_entries WHERE id = ? LIMIT 1', [id]);
+      const rawAfter = rawAfterRows[0] || updatedEntry;
+
+      const { undoActionId } = await recordAuditAndUndo(req, {
         model_name: 'journal_entries',
         action_type: 'UPDATE',
+        undo_action_type: rawBefore ? 'UPDATE_RECORD' : null,
         record_id: id,
-        description: 'Updated journal entry'
+        record_identifier: `Journal #${id} (${rawAfter.customer_name || ''})`,
+        description: `Updated journal entry #${id}`,
+        target_table: 'journal_entries',
+        undo_mode: 'SNAPSHOT_RESTORE',
+        before_data: rawBefore,
+        after_data: rawAfter,
+        changes: rawBefore ? compareChanges(rawBefore, rawAfter) : null,
+        action_data: rawBefore ? { table_name: 'journal_entries', previous_values: [rawBefore] } : null
       });
 
-      res.status(200).json({ success: true, message: 'Journal entry updated successfully', data: updatedEntry });
+      res.status(200).json({ success: true, message: 'Journal entry updated successfully', data: updatedEntry, undoActionId });
     } catch (error) {
       console.error('Error in update journal entry:', error);
       res.status(500).json({ success: false, message: 'Server Error', error: error.message });
@@ -269,20 +294,30 @@ const journalEntryController = {
         return res.status(403).json({ success: false, message: 'You do not have access to this journal entry' });
       }
 
+      const [rawBeforeRows] = await db.query('SELECT * FROM journal_entries WHERE id = ? LIMIT 1', [id]);
+      const rawBefore = rawBeforeRows[0] || null;
+
       const deleted = await JournalEntryModel.delete(id);
 
       if (!deleted) {
         return res.status(404).json({ success: false, message: 'Journal entry not found' });
       }
 
-      await logUserActivity(req, {
+      const { undoActionId } = await recordAuditAndUndo(req, {
         model_name: 'journal_entries',
         action_type: 'DELETE',
+        undo_action_type: rawBefore ? 'DELETE_RECORD' : null,
         record_id: id,
-        description: 'Deleted journal entry'
+        record_identifier: `Journal #${id}${rawBefore?.customer_name ? ` (${rawBefore.customer_name})` : ''}`,
+        description: `Deleted journal entry #${id}`,
+        target_table: 'journal_entries',
+        undo_mode: 'SNAPSHOT_RESTORE',
+        before_data: rawBefore,
+        changes: rawBefore ? buildDeleteSnapshot(rawBefore) : null,
+        action_data: rawBefore ? { table_name: 'journal_entries', deleted_records: [rawBefore] } : null
       });
 
-      res.status(200).json({ success: true, message: 'Journal entry deleted successfully' });
+      res.status(200).json({ success: true, message: 'Journal entry deleted successfully', undoActionId });
     } catch (error) {
       console.error('Error in delete journal entry:', error);
       res.status(500).json({ success: false, message: 'Server Error', error: error.message });

@@ -4,9 +4,10 @@ const BoxInventory = require('../model/box_inventory_model');
 const ShrinkInventory = require('../model/shrink_inventory_model');
 const LdInventory = require('../model/ld_inventory_model');
 const db = require('../config/db');
-const { logUserActivity } = require('../utils/activityLogger');
-const { compareChanges } = require('../utils/compareChanges');
+const { logUserActivity, recordAuditAndUndo } = require('../utils/activityLogger');
+const { compareChanges, buildCreateSnapshot, buildDeleteSnapshot } = require('../utils/compareChanges');
 const SalesLock = require('../model/sales_lock_model');
+const UndoAction = require('../model/undo_action_model');
 
 const masterController = {
   createItem: async (req, res) => {
@@ -22,13 +23,21 @@ const masterController = {
 
       const created_by = req.user.id;
       const newItem = await MasterItem.create({ ...req.body, created_by });
-      await logUserActivity(req, {
+      const { undoActionId } = await recordAuditAndUndo(req, {
         model_name: 'master_items',
         action_type: 'CREATE',
+        undo_action_type: 'CREATE_RECORD',
         record_id: newItem.id,
-        description: 'Created master item'
+        record_identifier: newItem.item_code || `Master #${newItem.id}`,
+        record_label: newItem.item_code || `Master #${newItem.id}`,
+        description: `Created master item ${newItem.item_code || newItem.id}`,
+        target_table: 'master_items',
+        undo_mode: 'DELETE_INSERTED',
+        after_data: newItem,
+        changes: buildCreateSnapshot(newItem),
+        action_data: { table_name: 'master_items', created_ids: [newItem.id] }
       });
-      res.status(201).json({ success: true, data: newItem });
+      res.status(201).json({ success: true, data: newItem, undoActionId });
     } catch (error) {
       res.status(500).json({ success: false, message: 'Server Error', error: error.message });
     }
@@ -86,16 +95,25 @@ const masterController = {
         return res.status(404).json({ success: false, message: 'Item not found' });
       }
 
-      // Compare old vs new values and log changes
-      const changes = compareChanges(oldRecord, itemData);
-      await logUserActivity(req, {
+      // Compare old vs new values and log changes + record undo
+      const updatedRecord = (await MasterItem.findById(id)) || { ...oldRecord, ...itemData };
+      const changes = compareChanges(oldRecord, updatedRecord);
+      const { undoActionId } = await recordAuditAndUndo(req, {
         model_name: 'master_items',
         action_type: 'UPDATE',
+        undo_action_type: 'UPDATE_RECORD',
         record_id: id,
-        description: 'Updated master item',
-        changes: changes
+        record_identifier: updatedRecord.item_code || oldRecord.item_code || `Master #${id}`,
+        record_label: updatedRecord.item_code || oldRecord.item_code || `Master #${id}`,
+        description: `Updated master item ${updatedRecord.item_code || id}`,
+        target_table: 'master_items',
+        undo_mode: 'SNAPSHOT_RESTORE',
+        before_data: oldRecord,
+        after_data: updatedRecord,
+        changes,
+        action_data: { table_name: 'master_items', previous_values: [oldRecord] }
       });
-      res.status(200).json({ success: true, message: 'Item updated successfully' });
+      res.status(200).json({ success: true, message: 'Item updated successfully', undoActionId });
     } catch (error) {
       res.status(500).json({ success: false, message: 'Server Error', error: error.message });
     }
@@ -108,17 +126,29 @@ const masterController = {
       if (!id) {
         return res.status(400).json({ success: false, message: 'Item ID is required in the body.' });
       }
+      const oldRecord = await MasterItem.findById(id);
+      if (!oldRecord) {
+        return res.status(404).json({ success: false, message: 'Item not found' });
+      }
       const affectedRows = await MasterItem.delete(id);
       if (affectedRows === 0) {
         return res.status(404).json({ success: false, message: 'Item not found' });
       }
-      await logUserActivity(req, {
+      const { undoActionId } = await recordAuditAndUndo(req, {
         model_name: 'master_items',
         action_type: 'DELETE',
+        undo_action_type: 'DELETE_RECORD',
         record_id: id,
-        description: 'Deleted master item'
+        record_identifier: oldRecord.item_code || `Master #${id}`,
+        record_label: oldRecord.item_code || `Master #${id}`,
+        description: `Deleted master item ${oldRecord.item_code || id}`,
+        target_table: 'master_items',
+        undo_mode: 'SNAPSHOT_RESTORE',
+        before_data: oldRecord,
+        changes: buildDeleteSnapshot(oldRecord),
+        action_data: { table_name: 'master_items', deleted_records: [oldRecord] }
       });
-      res.status(200).json({ success: true, message: 'Item deleted successfully' });
+      res.status(200).json({ success: true, message: 'Item deleted successfully', undoActionId });
     } catch (error) {
       res.status(500).json({ success: false, message: 'Server Error', error: error.message });
     }
@@ -162,6 +192,10 @@ const masterController = {
       const failed = [];
       const success = [];
       const created = [];
+      const createdIds = [];
+      const previousValues = [];
+      const afterValues = [];
+      const batchChanges = {};
 
       for (const itemData of items) {
         const { id, ...fieldsToUpdate } = itemData;
@@ -172,11 +206,15 @@ const masterController = {
             const created_by = req.user.id;
             const newItem = await MasterItem.create({ ...fieldsToUpdate, created_by });
             created.push({ id: newItem.id });
+            createdIds.push(newItem.id);
             await logUserActivity(req, {
               model_name: 'master_items',
               action_type: 'CREATE',
               record_id: newItem.id,
-              description: 'Created master item (batch)'
+              record_identifier: newItem.item_code || `Master #${newItem.id}`,
+              description: 'Created master item (batch)',
+              after_data: newItem,
+              changes: buildCreateSnapshot(newItem)
             });
           } catch (error) {
             failed.push({ id: null, message: error.message });
@@ -195,18 +233,49 @@ const masterController = {
             failed.push({ id, message: 'Master item not found' });
           } else {
             success.push({ id });
+            previousValues.push(oldRecord);
+            const updatedRec = (await MasterItem.findById(id)) || { ...oldRecord, ...fieldsToUpdate };
+            afterValues.push(updatedRec);
             const changes = compareChanges(oldRecord, fieldsToUpdate);
-            await logUserActivity(req, {
-              model_name: 'master_items',
-              action_type: 'UPDATE',
-              record_id: id,
-              description: 'Updated master item (batch)',
-              changes: changes
-            });
+            if (changes && Object.keys(changes).length > 0) {
+              batchChanges[oldRecord.item_code || `Master #${id}`] = changes;
+            }
           }
         } catch (error) {
           failed.push({ id, message: error.message });
         }
+      }
+
+      if (createdIds.length > 0) {
+        await UndoAction.recordAction({
+          user_id: req.user?.id,
+          user_name: req.user?.username || req.user?.name,
+          module: 'master_items',
+          action_type: 'BATCH_CREATE',
+          record_id: createdIds.join(','),
+          record_identifier: `${createdIds.length} Master Item(s)`,
+          description: `Batch created ${createdIds.length} master item(s)`,
+          target_table: 'master_items',
+          undo_mode: 'DELETE_INSERTED',
+          action_data: { table_name: 'master_items', created_ids: createdIds }
+        });
+      }
+
+      if (previousValues.length > 0) {
+        await recordAuditAndUndo(req, {
+          model_name: 'master_items',
+          action_type: 'BATCH_UPDATE',
+          undo_action_type: 'BATCH_EDIT',
+          record_id: previousValues.map((r) => r.id).join(','),
+          record_identifier: `${previousValues.length} Master Item(s)`,
+          description: `Batch updated ${previousValues.length} master item(s)`,
+          target_table: 'master_items',
+          undo_mode: 'SNAPSHOT_RESTORE',
+          before_data: previousValues,
+          after_data: afterValues,
+          changes: Object.keys(batchChanges).length > 0 ? batchChanges : null,
+          action_data: { table_name: 'master_items', previous_values: previousValues }
+        });
       }
 
       res.status(200).json({ success: true, updated: success.length, created: created.length, failed });
@@ -224,24 +293,37 @@ const masterController = {
 
       let deletedCount = 0;
       const failed = [];
+      const deletedRecords = [];
 
       for (const id of ids) {
         try {
+          const oldRecord = await MasterItem.findById(id);
           const affected = await MasterItem.delete(id);
           if (affected > 0) {
             deletedCount++;
-            await logUserActivity(req, {
-              model_name: 'master_items',
-              action_type: 'DELETE',
-              record_id: id,
-              description: 'Deleted master item (batch)'
-            });
+            if (oldRecord) deletedRecords.push(oldRecord);
           } else {
             failed.push({ id, message: 'Master item not found' });
           }
         } catch (error) {
           failed.push({ id, message: error.message });
         }
+      }
+
+      if (deletedRecords.length > 0) {
+        await recordAuditAndUndo(req, {
+          model_name: 'master_items',
+          action_type: 'BATCH_DELETE',
+          undo_action_type: 'BATCH_DELETE',
+          record_id: deletedRecords.map((r) => r.id).join(','),
+          record_identifier: `${deletedRecords.length} Master Item(s)`,
+          description: `Batch deleted ${deletedRecords.length} master item(s)`,
+          target_table: 'master_items',
+          undo_mode: 'SNAPSHOT_RESTORE',
+          before_data: deletedRecords,
+          changes: { deleted_count: { old: deletedRecords.length, new: 0 } },
+          action_data: { table_name: 'master_items', deleted_records: deletedRecords }
+        });
       }
 
       res.status(200).json({ success: true, deletedCount, failed });
@@ -332,11 +414,29 @@ const masterController = {
         }
       }
 
-      await logUserActivity(req, {
-        model_name: 'inventory_items',
-        action_type: 'CREATE',
-        description: `Created inventory from master for ${normalizedCustomerCode} [${contactType}] (created: ${created.length}, skipped: ${skipped.length}, failed: ${failed.length})`
-      });
+      let undoActionId = null;
+      if (created.length > 0) {
+        const resAudit = await recordAuditAndUndo(req, {
+          model_name: 'inventory_items',
+          action_type: 'BATCH_CREATE',
+          undo_action_type: 'BATCH_CREATE_ITEMS',
+          record_id: created.map((c) => c.id).join(','),
+          record_identifier: `${created.length} items for ${normalizedCustomerCode}`,
+          description: `Created ${created.length} inventory item(s) from master for ${normalizedCustomerCode} [${contactType}]`,
+          target_table: 'inventory_items',
+          undo_mode: 'DELETE_INSERTED',
+          after_data: created,
+          changes: { created_count: { old: 0, new: created.length }, items: created.map((c) => c.item_code) },
+          action_data: { table_name: 'inventory_items', created_item_ids: created.map((c) => c.id) }
+        });
+        undoActionId = resAudit.undoActionId;
+      } else {
+        await logUserActivity(req, {
+          model_name: 'inventory_items',
+          action_type: 'CREATE',
+          description: `Created inventory from master for ${normalizedCustomerCode} [${contactType}] (created: ${created.length}, skipped: ${skipped.length}, failed: ${failed.length})`
+        });
+      }
 
       res.status(200).json({
         success: true,
@@ -347,7 +447,8 @@ const masterController = {
         failedCount: failed.length,
         created,
         skipped,
-        failed
+        failed,
+        undoActionId
       });
     } catch (error) {
       res.status(500).json({ success: false, message: 'Server Error', error: error.message });

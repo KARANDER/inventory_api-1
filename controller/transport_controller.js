@@ -1,6 +1,6 @@
 const Transport = require('../model/transport_model');
-const { logUserActivity } = require('../utils/activityLogger');
-const { compareChanges } = require('../utils/compareChanges');
+const { recordAuditAndUndo } = require('../utils/activityLogger');
+const { compareChanges, buildCreateSnapshot, buildDeleteSnapshot } = require('../utils/compareChanges');
 
 const transportController = {
   addTransport: async (req, res) => {
@@ -10,13 +10,21 @@ const transportController = {
         return res.status(400).json({ success: false, message: 'The "name" field is required.' });
       }
       const newTransport = await Transport.create(name);
-      await logUserActivity(req, {
+      const { undoActionId } = await recordAuditAndUndo(req, {
         model_name: 'transport',
         action_type: 'CREATE',
+        undo_action_type: 'CREATE_RECORD',
         record_id: newTransport.id,
-        description: `Created transport ${name}`
+        record_identifier: name,
+        record_label: name,
+        description: `Created transport ${name}`,
+        target_table: 'transport',
+        undo_mode: 'DELETE_INSERTED',
+        after_data: newTransport,
+        changes: buildCreateSnapshot(newTransport),
+        action_data: { table_name: 'transport', created_ids: [newTransport.id] }
       });
-      res.status(201).json({ success: true, message: 'Transport added successfully', data: newTransport });
+      res.status(201).json({ success: true, message: 'Transport added successfully', data: newTransport, undoActionId });
     } catch (error) {
       // Handle potential duplicate entry error
       if (error.code === 'ER_DUP_ENTRY') {
@@ -53,16 +61,25 @@ const transportController = {
         return res.status(404).json({ success: false, message: 'Transport not found.' });
       }
       
-      // Compare old vs new values and log changes
+      // Compare old vs new values and log changes + undo
+      const updatedRecord = { ...oldRecord, name };
       const changes = compareChanges(oldRecord, { name });
-      await logUserActivity(req, {
+      const { undoActionId } = await recordAuditAndUndo(req, {
         model_name: 'transport',
         action_type: 'UPDATE',
+        undo_action_type: 'UPDATE_RECORD',
         record_id: id,
+        record_identifier: name,
+        record_label: name,
         description: `Updated transport ${name}`,
-        changes: changes
+        target_table: 'transport',
+        undo_mode: 'SNAPSHOT_RESTORE',
+        before_data: oldRecord,
+        after_data: updatedRecord,
+        changes,
+        action_data: { table_name: 'transport', previous_values: [oldRecord] }
       });
-      res.status(200).json({ success: true, message: 'Transport updated successfully.' });
+      res.status(200).json({ success: true, message: 'Transport updated successfully.', undoActionId });
     } catch (error) {
        if (error.code === 'ER_DUP_ENTRY') {
         return res.status(409).json({ success: false, message: 'This transport name already exists.' });
@@ -77,17 +94,29 @@ const transportController = {
       if (!id) {
         return res.status(400).json({ success: false, message: 'The "id" field is required.' });
       }
+      const oldRecord = await Transport.findById(id);
+      if (!oldRecord) {
+        return res.status(404).json({ success: false, message: 'Transport not found.' });
+      }
       const affectedRows = await Transport.delete(id);
       if (affectedRows === 0) {
         return res.status(404).json({ success: false, message: 'Transport not found.' });
       }
-      await logUserActivity(req, {
+      const { undoActionId } = await recordAuditAndUndo(req, {
         model_name: 'transport',
         action_type: 'DELETE',
+        undo_action_type: 'DELETE_RECORD',
         record_id: id,
-        description: 'Deleted transport'
+        record_identifier: oldRecord.name || `Transport #${id}`,
+        record_label: oldRecord.name || `Transport #${id}`,
+        description: `Deleted transport ${oldRecord.name || id}`,
+        target_table: 'transport',
+        undo_mode: 'SNAPSHOT_RESTORE',
+        before_data: oldRecord,
+        changes: buildDeleteSnapshot(oldRecord),
+        action_data: { table_name: 'transport', deleted_records: [oldRecord] }
       });
-      res.status(200).json({ success: true, message: 'Transport deleted successfully.' });
+      res.status(200).json({ success: true, message: 'Transport deleted successfully.', undoActionId });
     } catch (error) {
       res.status(500).json({ success: false, message: 'Server Error', error: error.message });
     }

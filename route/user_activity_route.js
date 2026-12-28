@@ -6,11 +6,11 @@ const checkPermission = require('../middlewares/checkPermission');
 
 router.use(authMiddleware);
 
-// Use 'accounts' permission for admin-like access to activity log
-const permission = 'accounts';
+const historyPermissions = ['accounts', 'bank-and-cash-accounts'];
 
-router.post('/getHistory', checkPermission(permission), userActivityController.getHistory);
-router.post('/batchDeleteHistory', checkPermission(permission), userActivityController.batchDeleteHistory);
+router.post('/getHistory', checkPermission(historyPermissions), userActivityController.getHistory);
+router.get('/meta', checkPermission(historyPermissions), userActivityController.getMeta);
+router.post('/meta', checkPermission(historyPermissions), userActivityController.getMeta);
+router.post('/batchDeleteHistory', checkPermission(historyPermissions), userActivityController.batchDeleteHistory);
 
 module.exports = router;
-

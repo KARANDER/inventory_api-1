@@ -17,7 +17,7 @@ const optionalAuth = (req, res, next) => {
 };
 
 router.get('/field-controls', controller.getFieldControls);
-router.post('/field-controls', controller.saveFieldControls);
+router.post('/field-controls', optionalAuth, controller.saveFieldControls);
 
 router.get('/columns/:pageKey', optionalAuth, controller.getColumnSettings);
 router.post('/columns/:pageKey', optionalAuth, controller.saveColumnSettings);

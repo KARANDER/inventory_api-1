@@ -1,5 +1,6 @@
 const JournalCustomerModel = require('../model/journal_customer_model');
-const { logUserActivity } = require('../utils/activityLogger');
+const { recordAuditAndUndo } = require('../utils/activityLogger');
+const { compareChanges, buildCreateSnapshot, buildDeleteSnapshot } = require('../utils/compareChanges');
 
 const journalCustomerController = {
   // Get all customers (for dropdown)
@@ -36,17 +37,26 @@ const journalCustomerController = {
         notes: notes || null,
       });
 
-      await logUserActivity(req, {
+      const { undoActionId } = await recordAuditAndUndo(req, {
         model_name: 'journal_customers',
         action_type: 'CREATE',
+        undo_action_type: 'CREATE_RECORD',
         record_id: newCustomer.id,
+        record_identifier: newCustomer.name,
+        record_label: newCustomer.name,
         description: `Created journal customer: ${newCustomer.name}`,
+        target_table: 'journal_customers',
+        undo_mode: 'DELETE_INSERTED',
+        after_data: newCustomer,
+        changes: buildCreateSnapshot(newCustomer),
+        action_data: { table_name: 'journal_customers', created_ids: [newCustomer.id] }
       });
 
       res.status(201).json({
         success: true,
         message: 'Customer created successfully',
         data: newCustomer,
+        undoActionId,
       });
     } catch (error) {
       console.error('Error in create journal customer:', error);
@@ -82,6 +92,13 @@ const journalCustomerController = {
         });
       }
 
+      const oldRecord = await JournalCustomerModel.getById(id);
+      if (!oldRecord) {
+        return res
+          .status(404)
+          .json({ success: false, message: 'Customer not found' });
+      }
+
       const updatedCustomer = await JournalCustomerModel.update(id, {
         name: name !== undefined ? name.trim() : undefined,
         notes,
@@ -93,17 +110,27 @@ const journalCustomerController = {
           .json({ success: false, message: 'Customer not found' });
       }
 
-      await logUserActivity(req, {
+      const { undoActionId } = await recordAuditAndUndo(req, {
         model_name: 'journal_customers',
         action_type: 'UPDATE',
+        undo_action_type: 'UPDATE_RECORD',
         record_id: id,
+        record_identifier: updatedCustomer.name,
+        record_label: updatedCustomer.name,
         description: `Updated journal customer: ${updatedCustomer.name}`,
+        target_table: 'journal_customers',
+        undo_mode: 'SNAPSHOT_RESTORE',
+        before_data: oldRecord,
+        after_data: updatedCustomer,
+        changes: compareChanges(oldRecord, updatedCustomer),
+        action_data: { table_name: 'journal_customers', previous_values: [oldRecord] }
       });
 
       res.status(200).json({
         success: true,
         message: 'Customer updated successfully',
         data: updatedCustomer,
+        undoActionId,
       });
     } catch (error) {
       console.error('Error in update journal customer:', error);
@@ -132,6 +159,13 @@ const journalCustomerController = {
           .json({ success: false, message: 'Customer ID is required' });
       }
 
+      const oldRecord = await JournalCustomerModel.getById(id);
+      if (!oldRecord) {
+        return res
+          .status(404)
+          .json({ success: false, message: 'Customer not found' });
+      }
+
       const deleted = await JournalCustomerModel.delete(id);
 
       if (!deleted) {
@@ -140,16 +174,24 @@ const journalCustomerController = {
           .json({ success: false, message: 'Customer not found' });
       }
 
-      await logUserActivity(req, {
+      const { undoActionId } = await recordAuditAndUndo(req, {
         model_name: 'journal_customers',
         action_type: 'DELETE',
+        undo_action_type: 'DELETE_RECORD',
         record_id: id,
-        description: 'Deleted journal customer',
+        record_identifier: oldRecord.name,
+        record_label: oldRecord.name,
+        description: `Deleted journal customer ${oldRecord.name}`,
+        target_table: 'journal_customers',
+        undo_mode: 'SNAPSHOT_RESTORE',
+        before_data: oldRecord,
+        changes: buildDeleteSnapshot(oldRecord),
+        action_data: { table_name: 'journal_customers', deleted_records: [oldRecord] }
       });
 
       res
         .status(200)
-        .json({ success: true, message: 'Customer deleted successfully' });
+        .json({ success: true, message: 'Customer deleted successfully', undoActionId });
     } catch (error) {
       console.error('Error in delete journal customer:', error);
 

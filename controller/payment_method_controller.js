@@ -1,5 +1,6 @@
 const PaymentMethodModel = require('../model/payment_method_model');
-const { logUserActivity } = require('../utils/activityLogger');
+const { recordAuditAndUndo } = require('../utils/activityLogger');
+const { compareChanges, buildCreateSnapshot, buildDeleteSnapshot } = require('../utils/compareChanges');
 
 const paymentMethodController = {
   // Get all payment methods
@@ -23,15 +24,23 @@ const paymentMethodController = {
       }
 
       const newMethod = await PaymentMethodModel.create(name.trim());
-      
-      await logUserActivity(req, {
+
+      const { undoActionId } = await recordAuditAndUndo(req, {
         model_name: 'payment_methods',
         action_type: 'CREATE',
+        undo_action_type: 'CREATE_RECORD',
         record_id: newMethod.id,
-        description: `Created payment method: ${name}`
+        record_identifier: newMethod.name || name,
+        record_label: newMethod.name || name,
+        description: `Created payment method: ${name}`,
+        target_table: 'payment_methods',
+        undo_mode: 'DELETE_INSERTED',
+        after_data: newMethod,
+        changes: buildCreateSnapshot(newMethod),
+        action_data: { table_name: 'payment_methods', created_ids: [newMethod.id] }
       });
 
-      res.status(201).json({ success: true, message: 'Payment method created successfully', data: newMethod });
+      res.status(201).json({ success: true, message: 'Payment method created successfully', data: newMethod, undoActionId });
     } catch (error) {
       console.error('Error in create payment method:', error);
       
@@ -56,20 +65,34 @@ const paymentMethodController = {
         return res.status(400).json({ success: false, message: 'Payment method name is required' });
       }
 
+      const oldRecord = await PaymentMethodModel.getById(id);
+      if (!oldRecord) {
+        return res.status(404).json({ success: false, message: 'Payment method not found' });
+      }
+
       const updatedMethod = await PaymentMethodModel.update(id, name.trim());
 
       if (!updatedMethod) {
         return res.status(404).json({ success: false, message: 'Payment method not found' });
       }
 
-      await logUserActivity(req, {
+      const { undoActionId } = await recordAuditAndUndo(req, {
         model_name: 'payment_methods',
         action_type: 'UPDATE',
+        undo_action_type: 'UPDATE_RECORD',
         record_id: id,
-        description: `Updated payment method: ${name}`
+        record_identifier: updatedMethod.name || name,
+        record_label: updatedMethod.name || name,
+        description: `Updated payment method: ${name}`,
+        target_table: 'payment_methods',
+        undo_mode: 'SNAPSHOT_RESTORE',
+        before_data: oldRecord,
+        after_data: updatedMethod,
+        changes: compareChanges(oldRecord, updatedMethod),
+        action_data: { table_name: 'payment_methods', previous_values: [oldRecord] }
       });
 
-      res.status(200).json({ success: true, message: 'Payment method updated successfully', data: updatedMethod });
+      res.status(200).json({ success: true, message: 'Payment method updated successfully', data: updatedMethod, undoActionId });
     } catch (error) {
       console.error('Error in update payment method:', error);
       
@@ -90,20 +113,33 @@ const paymentMethodController = {
         return res.status(400).json({ success: false, message: 'Payment method ID is required' });
       }
 
+      const oldRecord = await PaymentMethodModel.getById(id);
+      if (!oldRecord) {
+        return res.status(404).json({ success: false, message: 'Payment method not found' });
+      }
+
       const deleted = await PaymentMethodModel.delete(id);
 
       if (!deleted) {
         return res.status(404).json({ success: false, message: 'Payment method not found' });
       }
 
-      await logUserActivity(req, {
+      const { undoActionId } = await recordAuditAndUndo(req, {
         model_name: 'payment_methods',
         action_type: 'DELETE',
+        undo_action_type: 'DELETE_RECORD',
         record_id: id,
-        description: 'Deleted payment method'
+        record_identifier: oldRecord.name || `Method #${id}`,
+        record_label: oldRecord.name || `Method #${id}`,
+        description: `Deleted payment method ${oldRecord.name || id}`,
+        target_table: 'payment_methods',
+        undo_mode: 'SNAPSHOT_RESTORE',
+        before_data: oldRecord,
+        changes: buildDeleteSnapshot(oldRecord),
+        action_data: { table_name: 'payment_methods', deleted_records: [oldRecord] }
       });
 
-      res.status(200).json({ success: true, message: 'Payment method deleted successfully' });
+      res.status(200).json({ success: true, message: 'Payment method deleted successfully', undoActionId });
     } catch (error) {
       console.error('Error in delete payment method:', error);
       

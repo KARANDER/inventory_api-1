@@ -1,7 +1,8 @@
 // controller/employee_controller.js
 
 const EmployeeModel = require('../model/employee_model');
-const { logUserActivity } = require('../utils/activityLogger');
+const { recordAuditAndUndo } = require('../utils/activityLogger');
+const { compareChanges, buildCreateSnapshot, buildDeleteSnapshot } = require('../utils/compareChanges');
 const SalesLock = require('../model/sales_lock_model');
 
 const employeeController = {
@@ -46,14 +47,22 @@ const employeeController = {
 
             const newEmployee = await EmployeeModel.createEmployee(employeeData);
 
-            await logUserActivity(req, {
+            const { undoActionId } = await recordAuditAndUndo(req, {
                 model_name: 'employees',
                 action_type: 'CREATE',
+                undo_action_type: 'CREATE_RECORD',
                 record_id: newEmployee.id,
-                description: `Created new employee: ${newEmployee.name}`
+                record_identifier: newEmployee.name,
+                record_label: newEmployee.name,
+                description: `Created employee ${newEmployee.name}`,
+                target_table: 'employees',
+                undo_mode: 'DELETE_INSERTED',
+                after_data: newEmployee,
+                changes: buildCreateSnapshot(newEmployee),
+                action_data: { table_name: 'employees', created_ids: [newEmployee.id] }
             });
 
-            res.status(201).json({ success: true, data: newEmployee });
+            res.status(201).json({ success: true, data: newEmployee, undoActionId });
         } catch (error) {
             console.error('Error in createEmployee:', error);
             res.status(500).json({ success: false, message: 'Server Error', error: error.message });
@@ -94,6 +103,11 @@ const employeeController = {
                 return res.status(400).json({ success: false, message: 'Employee ID is required.' });
             }
 
+            const oldRecord = await EmployeeModel.getEmployeeById(id);
+            if (!oldRecord) {
+                return res.status(404).json({ success: false, message: 'Employee not found.' });
+            }
+
             // Handle file uploads if present
             const profileFile = req.files && req.files['profile_photo'] ? req.files['profile_photo'][0] : null;
             const documentFiles = req.files && req.files['document_photos'] ? req.files['document_photos'] : [];
@@ -110,14 +124,24 @@ const employeeController = {
                 return res.status(404).json({ success: false, message: 'Employee not found.' });
             }
 
-            await logUserActivity(req, {
+            const updatedRecord = (await EmployeeModel.getEmployeeById(id)) || { ...oldRecord, ...updateData };
+            const { undoActionId } = await recordAuditAndUndo(req, {
                 model_name: 'employees',
                 action_type: 'UPDATE',
+                undo_action_type: 'UPDATE_RECORD',
                 record_id: id,
-                description: `Updated employee ID: ${id}`
+                record_identifier: updatedRecord.name || oldRecord.name || `Employee #${id}`,
+                record_label: updatedRecord.name || oldRecord.name || `Employee #${id}`,
+                description: `Updated employee ${updatedRecord.name || id}`,
+                target_table: 'employees',
+                undo_mode: 'SNAPSHOT_RESTORE',
+                before_data: oldRecord,
+                after_data: updatedRecord,
+                changes: compareChanges(oldRecord, updatedRecord),
+                action_data: { table_name: 'employees', previous_values: [oldRecord] }
             });
 
-            res.status(200).json({ success: true, message: 'Employee updated successfully.' });
+            res.status(200).json({ success: true, message: 'Employee updated successfully.', undoActionId });
         } catch (error) {
             console.error('Error in updateEmployee:', error);
             res.status(500).json({ success: false, message: 'Server Error', error: error.message });
@@ -131,19 +155,32 @@ const employeeController = {
                 return res.status(400).json({ success: false, message: 'Employee ID is required.' });
             }
 
+            const oldRecord = await EmployeeModel.getEmployeeById(id);
+            if (!oldRecord) {
+                return res.status(404).json({ success: false, message: 'Employee not found.' });
+            }
+
             const affectedRows = await EmployeeModel.deleteEmployee(id);
             if (affectedRows === 0) {
                 return res.status(404).json({ success: false, message: 'Employee not found.' });
             }
 
-            await logUserActivity(req, {
+            const { undoActionId } = await recordAuditAndUndo(req, {
                 model_name: 'employees',
                 action_type: 'DELETE',
+                undo_action_type: 'DELETE_RECORD',
                 record_id: id,
-                description: `Deleted employee ID: ${id}`
+                record_identifier: oldRecord.name || `Employee #${id}`,
+                record_label: oldRecord.name || `Employee #${id}`,
+                description: `Deleted employee ${oldRecord.name || id}`,
+                target_table: 'employees',
+                undo_mode: 'SNAPSHOT_RESTORE',
+                before_data: oldRecord,
+                changes: buildDeleteSnapshot(oldRecord),
+                action_data: { table_name: 'employees', deleted_records: [oldRecord] }
             });
 
-            res.status(200).json({ success: true, message: 'Employee deleted successfully.' });
+            res.status(200).json({ success: true, message: 'Employee deleted successfully.', undoActionId });
         } catch (error) {
             console.error('Error in deleteEmployee:', error);
             res.status(500).json({ success: false, message: 'Server Error', error: error.message });

@@ -1,5 +1,7 @@
+const db = require('../config/db');
 const JobWork = require('../model/job_work_model');
-const { logUserActivity } = require('../utils/activityLogger');
+const { recordAuditAndUndo } = require('../utils/activityLogger');
+const { compareChanges, buildCreateSnapshot, buildDeleteSnapshot } = require('../utils/compareChanges');
 
 const jobWorkController = {
   createJobWork: async (req, res) => {
@@ -12,18 +14,27 @@ const jobWorkController = {
 
       const newRecord = await JobWork.create(jobWorkData);
 
+      let undoActionId = null;
       try {
-        await logUserActivity(req, {
+        const resAudit = await recordAuditAndUndo(req, {
           model_name: 'job_work',
           action_type: 'CREATE',
+          undo_action_type: 'CREATE_RECORD',
           record_id: newRecord.id,
-          description: `Created Job Work record #${newRecord.id} for item ${newRecord.item_code || ''}`
+          record_identifier: `JW #${newRecord.id}${newRecord.item_code ? ` (${newRecord.item_code})` : ''}`,
+          description: `Created Job Work record #${newRecord.id} for item ${newRecord.item_code || ''}`,
+          target_table: 'job_work',
+          undo_mode: 'DELETE_INSERTED',
+          after_data: newRecord,
+          changes: buildCreateSnapshot(newRecord),
+          action_data: { table_name: 'job_work', created_ids: [newRecord.id] }
         });
+        undoActionId = resAudit.undoActionId;
       } catch (logErr) {
         console.error('Activity logging failed for Job Work create:', logErr.message);
       }
 
-      res.status(201).json({ success: true, data: newRecord });
+      res.status(201).json({ success: true, data: newRecord, undoActionId });
     } catch (error) {
       console.error('Error in createJobWork:', error);
       res.status(500).json({ success: false, message: 'Server Error', error: error.message });
@@ -58,6 +69,11 @@ const jobWorkController = {
         return res.status(400).json({ success: false, message: 'ID is required.' });
       }
 
+      const oldRecord = await JobWork.findById(id);
+      if (!oldRecord) {
+        return res.status(404).json({ success: false, message: 'Record not found.' });
+      }
+
       const affected = await JobWork.update(id, data);
       if (affected === 0) {
         return res.status(404).json({ success: false, message: 'Record not found or no changes made.' });
@@ -65,18 +81,28 @@ const jobWorkController = {
 
       const updatedRecord = await JobWork.findById(id);
 
+      let undoActionId = null;
       try {
-        await logUserActivity(req, {
+        const resAudit = await recordAuditAndUndo(req, {
           model_name: 'job_work',
           action_type: 'UPDATE',
+          undo_action_type: 'UPDATE_RECORD',
           record_id: id,
-          description: `Updated Job Work record #${id}`
+          record_identifier: `JW #${id}${updatedRecord?.item_code ? ` (${updatedRecord.item_code})` : ''}`,
+          description: `Updated Job Work record #${id}`,
+          target_table: 'job_work',
+          undo_mode: 'SNAPSHOT_RESTORE',
+          before_data: oldRecord,
+          after_data: updatedRecord,
+          changes: compareChanges(oldRecord, updatedRecord || data),
+          action_data: { table_name: 'job_work', previous_values: [oldRecord] }
         });
+        undoActionId = resAudit.undoActionId;
       } catch (logErr) {
         console.error('Activity logging failed for Job Work update:', logErr.message);
       }
 
-      res.status(200).json({ success: true, data: updatedRecord });
+      res.status(200).json({ success: true, data: updatedRecord, undoActionId });
     } catch (error) {
       console.error('Error in updateJobWork:', error);
       res.status(500).json({ success: false, message: 'Server Error', error: error.message });
@@ -90,23 +116,37 @@ const jobWorkController = {
         return res.status(400).json({ success: false, message: 'ID is required.' });
       }
 
+      const oldRecord = await JobWork.findById(id);
+      if (!oldRecord) {
+        return res.status(404).json({ success: false, message: 'Record not found.' });
+      }
+
       const affected = await JobWork.delete(id);
       if (affected === 0) {
         return res.status(404).json({ success: false, message: 'Record not found.' });
       }
 
+      let undoActionId = null;
       try {
-        await logUserActivity(req, {
+        const resAudit = await recordAuditAndUndo(req, {
           model_name: 'job_work',
           action_type: 'DELETE',
+          undo_action_type: 'DELETE_RECORD',
           record_id: id,
-          description: `Deleted Job Work record #${id}`
+          record_identifier: `JW #${id}${oldRecord.item_code ? ` (${oldRecord.item_code})` : ''}`,
+          description: `Deleted Job Work record #${id}`,
+          target_table: 'job_work',
+          undo_mode: 'SNAPSHOT_RESTORE',
+          before_data: oldRecord,
+          changes: buildDeleteSnapshot(oldRecord),
+          action_data: { table_name: 'job_work', deleted_records: [oldRecord] }
         });
+        undoActionId = resAudit.undoActionId;
       } catch (logErr) {
         console.error('Activity logging failed for Job Work delete:', logErr.message);
       }
 
-      res.status(200).json({ success: true, message: 'Record deleted successfully.' });
+      res.status(200).json({ success: true, message: 'Record deleted successfully.', undoActionId });
     } catch (error) {
       console.error('Error in deleteJobWork:', error);
       res.status(500).json({ success: false, message: 'Server Error', error: error.message });
@@ -120,12 +160,40 @@ const jobWorkController = {
         return res.status(400).json({ success: false, message: 'Items array is required.' });
       }
 
+      const itemIds = items.map((i) => i.id).filter(Boolean);
+      let previousValues = [];
+      if (itemIds.length > 0) {
+        const [oldRows] = await db.query('SELECT * FROM job_work WHERE id IN (?)', [itemIds]);
+        previousValues = oldRows;
+      }
+
       const updatedCount = await JobWork.batchUpdate(items);
+
+      let undoActionId = null;
+      if (previousValues.length > 0) {
+        const [afterRows] = await db.query('SELECT * FROM job_work WHERE id IN (?)', [itemIds]);
+        const resAudit = await recordAuditAndUndo(req, {
+          model_name: 'job_work',
+          action_type: 'BATCH_UPDATE',
+          undo_action_type: 'BATCH_EDIT',
+          record_id: itemIds.join(','),
+          record_identifier: `${updatedCount} Job Work record(s)`,
+          description: `Batch updated ${updatedCount} job work record(s)`,
+          target_table: 'job_work',
+          undo_mode: 'SNAPSHOT_RESTORE',
+          before_data: previousValues,
+          after_data: afterRows,
+          changes: { updated_count: { old: previousValues.length, new: updatedCount } },
+          action_data: { table_name: 'job_work', previous_values: previousValues }
+        });
+        undoActionId = resAudit.undoActionId;
+      }
 
       res.status(200).json({
         success: true,
         message: `${updatedCount} records updated successfully.`,
-        updatedCount
+        updatedCount,
+        undoActionId
       });
     } catch (error) {
       console.error('Error in batchUpdateJobWork:', error);
@@ -140,12 +208,37 @@ const jobWorkController = {
         return res.status(400).json({ success: false, message: 'IDs array is required.' });
       }
 
+      let deletedRecords = [];
+      if (ids.length > 0) {
+        const [oldRows] = await db.query('SELECT * FROM job_work WHERE id IN (?)', [ids]);
+        deletedRecords = oldRows;
+      }
+
       const deletedCount = await JobWork.batchDelete(ids);
+
+      let undoActionId = null;
+      if (deletedRecords.length > 0) {
+        const resAudit = await recordAuditAndUndo(req, {
+          model_name: 'job_work',
+          action_type: 'BATCH_DELETE',
+          undo_action_type: 'BATCH_DELETE',
+          record_id: ids.join(','),
+          record_identifier: `${deletedCount} Job Work record(s)`,
+          description: `Batch deleted ${deletedCount} job work record(s)`,
+          target_table: 'job_work',
+          undo_mode: 'SNAPSHOT_RESTORE',
+          before_data: deletedRecords,
+          changes: { deleted_count: { old: deletedRecords.length, new: 0 } },
+          action_data: { table_name: 'job_work', deleted_records: deletedRecords }
+        });
+        undoActionId = resAudit.undoActionId;
+      }
 
       res.status(200).json({
         success: true,
         message: `${deletedCount} records deleted successfully.`,
-        deletedCount
+        deletedCount,
+        undoActionId
       });
     } catch (error) {
       console.error('Error in batchDeleteJobWork:', error);

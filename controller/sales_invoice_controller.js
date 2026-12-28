@@ -1,7 +1,7 @@
 const SalesInvoice = require('../model/sales_invoice_model');
 const db = require('../config/db');
-const { logUserActivity } = require('../utils/activityLogger');
-const { compareChanges } = require('../utils/compareChanges');
+const { logUserActivity, recordAuditAndUndo } = require('../utils/activityLogger');
+const { compareChanges, buildCreateSnapshot, buildDeleteSnapshot } = require('../utils/compareChanges');
 const SalesLock = require('../model/sales_lock_model');
 const UndoAction = require('../model/undo_action_model');
 
@@ -158,14 +158,21 @@ const salesInvoiceController = {
 
       const updated = await SalesInvoice.update(id, updateData);
 
-      // Compare old vs new values and log changes
+      // Compare old vs new values and log changes + record undo
       const changes = compareChanges(oldRecord, updateData);
-      await logUserActivity(req, {
+      await recordAuditAndUndo(req, {
         model_name: 'sales_invoices',
         action_type: 'UPDATE',
+        undo_action_type: 'UPDATE_RECORD',
         record_id: id,
-        description: 'Updated sales invoice',
-        changes: changes
+        record_identifier: `Sales Invoice #${oldRecord.invoice_no || id}`,
+        description: `Updated sales invoice ${oldRecord.invoice_no || id}`,
+        target_table: 'sales_invoice',
+        undo_mode: 'SNAPSHOT_RESTORE',
+        before_data: oldRecord,
+        after_data: updated?.[0] || { ...oldRecord, ...updateData },
+        changes,
+        action_data: { table_name: 'sales_invoice', previous_values: [oldRecord] }
       });
 
       res.status(200).json({
@@ -195,12 +202,20 @@ const salesInvoiceController = {
         });
       }
 
+      const oldRecord = await SalesInvoice.findById(id);
       await SalesInvoice.delete(id);
-      await logUserActivity(req, {
+      await recordAuditAndUndo(req, {
         model_name: 'sales_invoices',
         action_type: 'DELETE',
+        undo_action_type: oldRecord ? 'DELETE_RECORD' : null,
         record_id: id,
-        description: 'Deleted sales invoice'
+        record_identifier: `Sales Invoice #${oldRecord?.invoice_no || id}`,
+        description: `Deleted sales invoice ${oldRecord?.invoice_no || id}`,
+        target_table: 'sales_invoice',
+        undo_mode: 'SNAPSHOT_RESTORE',
+        before_data: oldRecord,
+        changes: oldRecord ? buildDeleteSnapshot(oldRecord) : null,
+        action_data: oldRecord ? { table_name: 'sales_invoice', deleted_records: [oldRecord] } : null
       });
 
       res.status(200).json({

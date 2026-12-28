@@ -1,6 +1,6 @@
 const Account = require('../model/account_model');
-const { logUserActivity } = require('../utils/activityLogger');
-const { compareChanges } = require('../utils/compareChanges');
+const { logUserActivity, recordAuditAndUndo } = require('../utils/activityLogger');
+const { compareChanges, buildCreateSnapshot, buildDeleteSnapshot } = require('../utils/compareChanges');
 const SalesLock = require('../model/sales_lock_model');
 
 const accountController = {
@@ -17,14 +17,21 @@ const accountController = {
 
       const created_by = req.user.id;
       const newAccount = await Account.create({ ...req.body, created_by });
-      // Log activity: account created
-      await logUserActivity(req, {
+      const { undoActionId } = await recordAuditAndUndo(req, {
         model_name: 'accounts',
         action_type: 'CREATE',
+        undo_action_type: 'CREATE_RECORD',
         record_id: newAccount.id,
-        description: `Created account`
+        record_identifier: newAccount.account_name || `Account #${newAccount.id}`,
+        record_label: newAccount.account_name || `Account #${newAccount.id}`,
+        description: `Created account ${newAccount.account_name || newAccount.id}`,
+        target_table: 'accounts',
+        undo_mode: 'DELETE_INSERTED',
+        after_data: newAccount,
+        changes: buildCreateSnapshot(newAccount),
+        action_data: { table_name: 'accounts', created_ids: [newAccount.id] }
       });
-      res.status(201).json({ success: true, data: newAccount });
+      res.status(201).json({ success: true, data: newAccount, undoActionId });
     } catch (error) {
       res.status(500).json({ success: false, message: 'Server Error', error: error.message });
     }
@@ -69,16 +76,25 @@ const accountController = {
         return res.status(404).json({ success: false, message: 'Account not found' });
       }
 
-      // Compare old vs new values and log changes
-      const changes = compareChanges(oldRecord, accountData);
-      await logUserActivity(req, {
+      // Compare old vs new values and log changes + undo
+      const updatedRecord = (await Account.findById(id)) || { ...oldRecord, ...accountData };
+      const changes = compareChanges(oldRecord, updatedRecord);
+      const { undoActionId } = await recordAuditAndUndo(req, {
         model_name: 'accounts',
         action_type: 'UPDATE',
+        undo_action_type: 'UPDATE_RECORD',
         record_id: id,
-        description: 'Updated account',
-        changes: changes
+        record_identifier: updatedRecord.account_name || oldRecord.account_name || `Account #${id}`,
+        record_label: updatedRecord.account_name || oldRecord.account_name || `Account #${id}`,
+        description: `Updated account ${updatedRecord.account_name || oldRecord.account_name || id}`,
+        target_table: 'accounts',
+        undo_mode: 'SNAPSHOT_RESTORE',
+        before_data: oldRecord,
+        after_data: updatedRecord,
+        changes,
+        action_data: { table_name: 'accounts', previous_values: [oldRecord] }
       });
-      res.status(200).json({ success: true, message: 'Account updated successfully' });
+      res.status(200).json({ success: true, message: 'Account updated successfully', undoActionId });
     } catch (error) {
       res.status(500).json({ success: false, message: 'Server Error', error: error.message });
     }
@@ -91,17 +107,29 @@ const accountController = {
       if (!id) {
         return res.status(400).json({ success: false, message: 'Account ID is required in the body.' });
       }
+      const oldRecord = await Account.findById(id);
+      if (!oldRecord) {
+        return res.status(404).json({ success: false, message: 'Account not found' });
+      }
       const affectedRows = await Account.delete(id);
       if (affectedRows === 0) {
         return res.status(404).json({ success: false, message: 'Account not found' });
       }
-      await logUserActivity(req, {
+      const { undoActionId } = await recordAuditAndUndo(req, {
         model_name: 'accounts',
         action_type: 'DELETE',
+        undo_action_type: 'DELETE_RECORD',
         record_id: id,
-        description: 'Deleted account'
+        record_identifier: oldRecord.account_name || `Account #${id}`,
+        record_label: oldRecord.account_name || `Account #${id}`,
+        description: `Deleted account ${oldRecord.account_name || id}`,
+        target_table: 'accounts',
+        undo_mode: 'SNAPSHOT_RESTORE',
+        before_data: oldRecord,
+        changes: buildDeleteSnapshot(oldRecord),
+        action_data: { table_name: 'accounts', deleted_records: [oldRecord] }
       });
-      res.status(200).json({ success: true, message: 'Account deleted successfully' });
+      res.status(200).json({ success: true, message: 'Account deleted successfully', undoActionId });
     } catch (error) {
       res.status(500).json({ success: false, message: 'Server Error', error: error.message });
     }
@@ -136,24 +164,37 @@ const accountController = {
 
       let deletedCount = 0;
       const failed = [];
+      const deletedRecords = [];
 
       for (const id of ids) {
         try {
+          const oldRecord = await Account.findById(id);
           const affected = await Account.delete(id);
           if (affected > 0) {
             deletedCount++;
-            await logUserActivity(req, {
-              model_name: 'accounts',
-              action_type: 'DELETE',
-              record_id: id,
-              description: 'Deleted account (batch)'
-            });
+            if (oldRecord) deletedRecords.push(oldRecord);
           } else {
             failed.push({ id, message: 'Account not found' });
           }
         } catch (error) {
           failed.push({ id, message: error.message });
         }
+      }
+
+      if (deletedRecords.length > 0) {
+        await recordAuditAndUndo(req, {
+          model_name: 'accounts',
+          action_type: 'BATCH_DELETE',
+          undo_action_type: 'BATCH_DELETE',
+          record_id: deletedRecords.map((r) => r.id).join(','),
+          record_identifier: `${deletedRecords.length} Account(s)`,
+          description: `Batch deleted ${deletedRecords.length} account(s)`,
+          target_table: 'accounts',
+          undo_mode: 'SNAPSHOT_RESTORE',
+          before_data: deletedRecords,
+          changes: { deleted_count: { old: deletedRecords.length, new: 0 } },
+          action_data: { table_name: 'accounts', deleted_records: deletedRecords }
+        });
       }
 
       res.status(200).json({ success: true, deletedCount, failed });

@@ -1,7 +1,21 @@
 const Contact = require('../model/contact_model');
-const { logUserActivity } = require('../utils/activityLogger');
-const { compareChanges } = require('../utils/compareChanges');
+const db = require('../config/db');
+const { logUserActivity, recordAuditAndUndo } = require('../utils/activityLogger');
+const { compareChanges, buildCreateSnapshot, buildDeleteSnapshot } = require('../utils/compareChanges');
 const SalesLock = require('../model/sales_lock_model');
+
+const loadContactSnapshot = async (id) => {
+  const [cRows] = await db.query('SELECT * FROM contacts WHERE id = ? LIMIT 1', [id]);
+  if (!cRows.length) return null;
+  const contact = cRows[0];
+  const [custRows] = await db.query('SELECT * FROM customer_details WHERE contact_id = ? LIMIT 1', [id]);
+  const [suppRows] = await db.query('SELECT * FROM supplier_details WHERE contact_id = ? LIMIT 1', [id]);
+  return {
+    contact,
+    customer_details: custRows[0] || null,
+    supplier_details: suppRows[0] || null
+  };
+};
 
 const contactController = {
   createContact: async (req, res) => {
@@ -40,13 +54,23 @@ const contactController = {
       };
 
       const newContact = await Contact.create(contactData);
-      await logUserActivity(req, {
+      const afterSnapshot = await loadContactSnapshot(newContact.id);
+      const contactLabel = `${newContact.contact_name || contactData.contact_name || ''}${newContact.code || contactData.code ? ` (${newContact.code || contactData.code})` : ''}`;
+      const { undoActionId } = await recordAuditAndUndo(req, {
         model_name: 'contacts',
         action_type: 'CREATE',
+        undo_action_type: 'CREATE_RECORD',
         record_id: newContact.id,
-        description: 'Created contact'
+        record_identifier: contactLabel || `Contact #${newContact.id}`,
+        record_label: contactLabel || `Contact #${newContact.id}`,
+        description: `Created ${contactType || 'Contact'} ${contactLabel}`,
+        target_table: 'contacts',
+        undo_mode: 'DELETE_INSERTED',
+        after_data: afterSnapshot || newContact,
+        changes: buildCreateSnapshot(newContact),
+        action_data: { table_name: 'contacts', created_ids: [newContact.id] }
       });
-      res.status(201).json({ success: true, data: newContact });
+      res.status(201).json({ success: true, data: newContact, undoActionId });
     } catch (error) {
       console.error("Create Contact Error:", error);
       res.status(500).json({ success: false, message: 'Server Error', error: error.message });
@@ -100,11 +124,12 @@ const contactController = {
         return res.status(400).json({ success: false, message: 'Contact ID is required.' });
       }
 
-      // Fetch old record before updating
+      // Fetch full old record + sub-details before updating
       const oldRecord = await Contact.findById(id);
       if (!oldRecord) {
         return res.status(404).json({ success: false, message: 'Contact not found' });
       }
+      const oldSnapshot = await loadContactSnapshot(id);
 
       // Parse details JSON if present
       if (typeof req.body.details === 'string') {
@@ -124,19 +149,27 @@ const contactController = {
 
       const updatedContact = await Contact.update(id, req.body);
 
-      // Compare old vs new values and log changes
-      // Note: For contacts, we compare the main fields (excluding nested details for simplicity)
+      const afterSnapshot = await loadContactSnapshot(id);
       const { details, updated_by, ...mainFields } = req.body;
-      const changes = compareChanges(oldRecord, mainFields);
+      const changes = compareChanges(oldRecord, { ...mainFields, ...(details || {}) });
+      const contactLabel = `${updatedContact?.contact_name || oldRecord.contact_name || ''}${updatedContact?.code || oldRecord.code ? ` (${updatedContact?.code || oldRecord.code})` : ''}`;
 
-      await logUserActivity(req, {
+      const { undoActionId } = await recordAuditAndUndo(req, {
         model_name: 'contacts',
         action_type: 'UPDATE',
+        undo_action_type: 'UPDATE_RECORD',
         record_id: id,
-        description: 'Updated contact',
-        changes: changes
+        record_identifier: contactLabel || `Contact #${id}`,
+        record_label: contactLabel || `Contact #${id}`,
+        description: `Updated contact ${contactLabel}`,
+        target_table: 'contacts',
+        undo_mode: 'SNAPSHOT_RESTORE',
+        before_data: oldSnapshot,
+        after_data: afterSnapshot,
+        changes,
+        action_data: { table_name: 'contacts', previous_values: oldSnapshot ? [oldSnapshot] : [] }
       });
-      res.status(200).json({ success: true, message: 'Contact updated successfully.', data: updatedContact });
+      res.status(200).json({ success: true, message: 'Contact updated successfully.', data: updatedContact, undoActionId });
     } catch (error) {
       console.error('Update Contact Error:', error);
       res.status(500).json({ success: false, message: 'Server Error', error: error.message });
@@ -150,15 +183,28 @@ const contactController = {
         return res.status(400).json({ success: false, message: 'Contact ID is required.' });
       }
 
+      const oldSnapshot = await loadContactSnapshot(id);
+      if (!oldSnapshot) {
+        return res.status(404).json({ success: false, message: 'Contact not found' });
+      }
       await Contact.delete(id);
 
-      await logUserActivity(req, {
+      const contactLabel = `${oldSnapshot.contact.contact_name || ''}${oldSnapshot.contact.code ? ` (${oldSnapshot.contact.code})` : ''}`;
+      const { undoActionId } = await recordAuditAndUndo(req, {
         model_name: 'contacts',
         action_type: 'DELETE',
+        undo_action_type: 'DELETE_RECORD',
         record_id: id,
-        description: 'Deleted contact'
+        record_identifier: contactLabel || `Contact #${id}`,
+        record_label: contactLabel || `Contact #${id}`,
+        description: `Deleted contact ${contactLabel}`,
+        target_table: 'contacts',
+        undo_mode: 'SNAPSHOT_RESTORE',
+        before_data: oldSnapshot,
+        changes: buildDeleteSnapshot(oldSnapshot.contact),
+        action_data: { table_name: 'contacts', deleted_records: [oldSnapshot] }
       });
-      res.status(200).json({ success: true, message: 'Contact deleted successfully.' });
+      res.status(200).json({ success: true, message: 'Contact deleted successfully.', undoActionId });
     } catch (error) {
       console.error('Delete Contact Error:', error);
       res.status(500).json({ success: false, message: 'Server Error', error: error.message });
@@ -230,20 +276,33 @@ const contactController = {
 
       let deletedCount = 0;
       const failed = [];
+      const deletedSnapshots = [];
 
       for (const id of ids) {
         try {
+          const snap = await loadContactSnapshot(id);
           await Contact.delete(id);
           deletedCount++;
-          await logUserActivity(req, {
-            model_name: 'contacts',
-            action_type: 'DELETE',
-            record_id: id,
-            description: 'Deleted contact (batch)'
-          });
+          if (snap) deletedSnapshots.push(snap);
         } catch (error) {
           failed.push({ id, message: error.message });
         }
+      }
+
+      if (deletedSnapshots.length > 0) {
+        await recordAuditAndUndo(req, {
+          model_name: 'contacts',
+          action_type: 'BATCH_DELETE',
+          undo_action_type: 'BATCH_DELETE',
+          record_id: deletedSnapshots.map((s) => s.contact.id).join(','),
+          record_identifier: `${deletedSnapshots.length} Contact(s)`,
+          description: `Batch deleted ${deletedSnapshots.length} contact(s)`,
+          target_table: 'contacts',
+          undo_mode: 'SNAPSHOT_RESTORE',
+          before_data: deletedSnapshots,
+          changes: { deleted_count: { old: deletedSnapshots.length, new: 0 } },
+          action_data: { table_name: 'contacts', deleted_records: deletedSnapshots }
+        });
       }
 
       res.status(200).json({ success: true, deletedCount, failed });

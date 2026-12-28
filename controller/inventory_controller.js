@@ -1,7 +1,7 @@
 const InventoryItem = require('../model/inventory_model');
 const db = require('../config/db');
-const { logUserActivity } = require('../utils/activityLogger');
-const { compareChanges } = require('../utils/compareChanges');
+const { logUserActivity, recordAuditAndUndo } = require('../utils/activityLogger');
+const { compareChanges, buildCreateSnapshot, buildDeleteSnapshot } = require('../utils/compareChanges');
 const SalesLock = require('../model/sales_lock_model');
 const UndoAction = require('../model/undo_action_model');
 
@@ -230,14 +230,22 @@ const inventoryController = {
         }
       }
 
-      // Send a success response with the newly created item
-      await logUserActivity(req, {
+      // Record activity & undo snapshot
+      const { undoActionId } = await recordAuditAndUndo(req, {
         model_name: 'inventory_items',
         action_type: 'CREATE',
+        undo_action_type: 'CREATE_RECORD',
         record_id: newItem.id,
-        description: 'Created inventory item'
+        record_identifier: newItem.code_user || `${item_code}${user || ''}`,
+        record_label: newItem.code_user || `${item_code}${user || ''}`,
+        description: `Created inventory item ${newItem.code_user || item_code}`,
+        target_table: 'inventory_items',
+        undo_mode: 'DELETE_INSERTED',
+        after_data: newItem,
+        changes: buildCreateSnapshot(newItem),
+        action_data: { table_name: 'inventory_items', created_ids: [newItem.id] }
       });
-      res.status(201).json({ success: true, data: formatItemForResponse(newItem) });
+      res.status(201).json({ success: true, data: formatItemForResponse(newItem), undoActionId });
 
     } catch (error) {
       // Log any errors that occur and send a server error response
@@ -324,16 +332,25 @@ const inventoryController = {
         return res.status(404).json({ success: false, message: 'Item not found' });
       }
 
-      // Compare old vs new values and log changes
-      const changes = compareChanges(oldRecord, itemData);
-      await logUserActivity(req, {
+      // Compare old vs new values and log changes + undo
+      const updatedRecord = (await InventoryItem.findById(id)) || { ...oldRecord, ...itemData };
+      const changes = compareChanges(oldRecord, updatedRecord);
+      const { undoActionId } = await recordAuditAndUndo(req, {
         model_name: 'inventory_items',
         action_type: 'UPDATE',
+        undo_action_type: 'UPDATE_RECORD',
         record_id: id,
-        description: 'Updated inventory item',
-        changes: changes
+        record_identifier: updatedRecord.code_user || oldRecord.code_user || `Item #${id}`,
+        record_label: updatedRecord.code_user || oldRecord.code_user || `Item #${id}`,
+        description: `Updated inventory item ${updatedRecord.code_user || oldRecord.code_user || id}`,
+        target_table: 'inventory_items',
+        undo_mode: 'SNAPSHOT_RESTORE',
+        before_data: oldRecord,
+        after_data: updatedRecord,
+        changes,
+        action_data: { table_name: 'inventory_items', previous_values: [oldRecord] }
       });
-      res.status(200).json({ success: true, message: 'Item updated successfully' });
+      res.status(200).json({ success: true, message: 'Item updated successfully', undoActionId });
     } catch (error) {
       res.status(500).json({ success: false, message: 'Server Error', error: error.message });
     }
@@ -346,17 +363,29 @@ const inventoryController = {
       if (!id) {
         return res.status(400).json({ success: false, message: 'Item ID is required in the body.' });
       }
+      const oldRecord = await InventoryItem.findById(id);
+      if (!oldRecord) {
+        return res.status(404).json({ success: false, message: 'Item not found' });
+      }
       const affectedRows = await InventoryItem.delete(id);
       if (affectedRows === 0) {
         return res.status(404).json({ success: false, message: 'Item not found' });
       }
-      await logUserActivity(req, {
+      const { undoActionId } = await recordAuditAndUndo(req, {
         model_name: 'inventory_items',
         action_type: 'DELETE',
+        undo_action_type: 'DELETE_RECORD',
         record_id: id,
-        description: 'Deleted inventory item'
+        record_identifier: oldRecord.code_user || `Item #${id}`,
+        record_label: oldRecord.code_user || `Item #${id}`,
+        description: `Deleted inventory item ${oldRecord.code_user || id}`,
+        target_table: 'inventory_items',
+        undo_mode: 'SNAPSHOT_RESTORE',
+        before_data: oldRecord,
+        changes: buildDeleteSnapshot(oldRecord),
+        action_data: { table_name: 'inventory_items', deleted_records: [oldRecord] }
       });
-      res.status(200).json({ success: true, message: 'Item deleted successfully' });
+      res.status(200).json({ success: true, message: 'Item deleted successfully', undoActionId });
     } catch (error) {
       res.status(500).json({ success: false, message: 'Server Error', error: error.message });
     }
@@ -370,6 +399,10 @@ const inventoryController = {
       const failed = [];
       const success = [];
       const created = [];
+      const createdIds = [];
+      const previousValues = [];
+      const afterValues = [];
+      const batchChanges = {};
 
       for (const itemData of items) {
         const { id, ...fieldsToUpdate } = itemData;
@@ -404,6 +437,7 @@ const inventoryController = {
             }
             const newItem = await InventoryItem.create(fieldsToUpdate);
             created.push({ id: newItem.id });
+            createdIds.push(newItem.id);
           } catch (error) {
             failed.push({ id: null, message: error.message });
           }
@@ -463,11 +497,51 @@ const inventoryController = {
             failed.push({ id, message: 'Item not found' });
           } else {
             success.push({ id });
+            previousValues.push(oldRecord);
+            const updatedRec = (await InventoryItem.findById(id)) || { ...oldRecord, ...fieldsToUpdate };
+            afterValues.push(updatedRec);
+            const diff = compareChanges(oldRecord, updatedRec);
+            if (diff && Object.keys(diff).length > 0) {
+              batchChanges[oldRecord.code_user || `Item #${id}`] = diff;
+            }
           }
         } catch (error) {
           failed.push({ id, message: error.message });
         }
       }
+
+      if (createdIds.length > 0) {
+        await recordAuditAndUndo(req, {
+          model_name: 'inventory_items',
+          action_type: 'BATCH_CREATE',
+          undo_action_type: 'BATCH_CREATE_ITEMS',
+          record_id: createdIds.join(','),
+          record_identifier: `${createdIds.length} Inventory Item(s)`,
+          description: `Batch created ${createdIds.length} inventory item(s)`,
+          target_table: 'inventory_items',
+          undo_mode: 'DELETE_INSERTED',
+          changes: { created_count: { old: 0, new: createdIds.length } },
+          action_data: { table_name: 'inventory_items', created_item_ids: createdIds }
+        });
+      }
+
+      if (previousValues.length > 0) {
+        await recordAuditAndUndo(req, {
+          model_name: 'inventory_items',
+          action_type: 'BATCH_UPDATE',
+          undo_action_type: 'BATCH_EDIT',
+          record_id: previousValues.map((r) => r.id).join(','),
+          record_identifier: `${previousValues.length} Inventory Item(s)`,
+          description: `Batch updated ${previousValues.length} inventory item(s)`,
+          target_table: 'inventory_items',
+          undo_mode: 'SNAPSHOT_RESTORE',
+          before_data: previousValues,
+          after_data: afterValues,
+          changes: Object.keys(batchChanges).length > 0 ? batchChanges : null,
+          action_data: { table_name: 'inventory_items', previous_values: previousValues }
+        });
+      }
+
       res.status(200).json({ success: true, updated: success.length, created: created.length, failed });
     } catch (error) {
       res.status(500).json({ success: false, message: 'Server Error', error: error.message });
@@ -481,13 +555,33 @@ const inventoryController = {
         return res.status(400).json({ success: false, message: "Request body must contain ids array." });
       }
       let deletedCount = 0;
+      const deletedRecords = [];
       for (const id of ids) {
         try {
+          const oldRecord = await InventoryItem.findById(id);
           const affected = await InventoryItem.delete(id);
-          if (affected > 0) deletedCount++;
+          if (affected > 0) {
+            deletedCount++;
+            if (oldRecord) deletedRecords.push(oldRecord);
+          }
         } catch {
           // optionally handle/log failures
         }
+      }
+      if (deletedRecords.length > 0) {
+        await recordAuditAndUndo(req, {
+          model_name: 'inventory_items',
+          action_type: 'BATCH_DELETE',
+          undo_action_type: 'BATCH_DELETE',
+          record_id: deletedRecords.map((r) => r.id).join(','),
+          record_identifier: `${deletedRecords.length} Inventory Item(s)`,
+          description: `Batch deleted ${deletedRecords.length} inventory item(s)`,
+          target_table: 'inventory_items',
+          undo_mode: 'SNAPSHOT_RESTORE',
+          before_data: deletedRecords,
+          changes: { deleted_count: { old: deletedRecords.length, new: 0 } },
+          action_data: { table_name: 'inventory_items', deleted_records: deletedRecords }
+        });
       }
       res.status(200).json({ success: true, deletedCount });
     } catch (error) {
