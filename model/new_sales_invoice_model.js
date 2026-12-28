@@ -50,6 +50,25 @@ const parseScrapValue = (raw) => {
 const buildScrapKey = (scrapVal) =>
   scrapVal === null ? 'any' : scrapVal.toFixed(2);
 
+const normalizeFallbackItemCode = (rawCode, customerIdVal) => {
+  const code = String(rawCode || '').trim();
+  const cust = String(customerIdVal || '').trim();
+  if (code && cust && code.length > cust.length && code.endsWith(cust)) {
+    return code.slice(0, code.length - cust.length);
+  }
+  return code;
+};
+
+const resolveOrderItemKeyCode = async (connection, rawCode, customerIdVal = '') => {
+  const cleanCode = String(rawCode || '').trim();
+  const masterCode = await resolveMasterItemCode(connection, cleanCode);
+  const resolved = masterCode || normalizeFallbackItemCode(cleanCode, customerIdVal) || cleanCode;
+  return {
+    masterCode: resolved,
+    keyCode: resolved.toLowerCase(),
+  };
+};
+
 const queryMatchingSalesOrders = async (
   connection,
   {
@@ -530,7 +549,7 @@ const Invoice = {
         return Number.isFinite(n) ? n : 0;
       };
 
-      const buildAgg = async (lineItems) => {
+      const buildAgg = async (lineItems, customerIdVal = '') => {
         const stock = {};
         const orders = {};
         const orderMeta = {};
@@ -551,13 +570,14 @@ const Invoice = {
           stock[itemCode].kg += kg;
 
           if (cleanFinish && pcs !== 0) {
-            const masterCode = (await resolveMasterItemCode(connection, itemCode)) || itemCode;
+            const { masterCode, keyCode } = await resolveOrderItemKeyCode(connection, itemCode, customerIdVal);
             const scrapVal = parseScrapValue((line.brass ?? line.scrap_lb ?? line.scrap) ?? 0);
             const scrapKey = buildScrapKey(scrapVal);
-            const key = `${masterCode}|||${cleanFinish.toLowerCase()}|||${scrapKey}`;
+            const baseKey = `${keyCode}|||${cleanFinish.toLowerCase()}`;
+            const key = `${baseKey}|||${scrapKey}`;
             orders[key] = (orders[key] || 0) + pcs;
             if (!orderMeta[key]) {
-              orderMeta[key] = { rawCode: itemCode, masterCode, cleanFinish, scrap: scrapVal };
+              orderMeta[key] = { rawCode: itemCode, masterCode, cleanFinish, scrap: scrapVal, baseKey };
             }
           }
         }
@@ -603,18 +623,94 @@ const Invoice = {
 
       const finalItems = Array.from(existingById.values());
 
-      const oldAgg = await buildAgg(existingItems);
-      const newAgg = await buildAgg(finalItems);
+      const invCustomerId = String(invoice.customer_id || '').trim();
+      const oldAgg = await buildAgg(existingItems, invCustomerId);
+      const newAgg = await buildAgg(finalItems, invCustomerId);
+
+      // Pair exact keys first, then pair non-conflicting scrap-changed lines on the same item+finish
+      const remainingOld = { ...oldAgg.orders };
+      const remainingNew = { ...newAgg.orders };
+      const pairedAdjustments = [];
+
+      // 1a) Exact key match (item + finish + scrap)
+      for (const key of Object.keys(remainingNew)) {
+        const oldVal = remainingOld[key] || 0;
+        const newVal = remainingNew[key] || 0;
+        if (oldVal > 0 && newVal > 0) {
+          const delta = newVal - oldVal;
+          delete remainingOld[key];
+          delete remainingNew[key];
+          if (delta !== 0) {
+            pairedAdjustments.push({
+              key,
+              meta: newAgg.orderMeta[key] || oldAgg.orderMeta[key],
+              deltaPcs: delta,
+            });
+          }
+        }
+      }
+
+      // 1b) Cross-scrap match on same item+finish ONLY when new scrap does NOT target a separate scrap-specific SO
+      for (const newKey of Object.keys(remainingNew)) {
+        const newPcs = remainingNew[newKey] || 0;
+        if (newPcs <= 0) continue;
+        const newMeta = newAgg.orderMeta[newKey];
+        if (!newMeta) continue;
+
+        const candidateOldKeys = Object.keys(remainingOld).filter(
+          (ok) => (remainingOld[ok] || 0) > 0 && oldAgg.orderMeta[ok]?.baseKey === newMeta.baseKey
+        );
+        if (candidateOldKeys.length === 0) continue;
+
+        const exactNewOrders = await queryMatchingSalesOrders(connection, {
+          rawCode: newMeta.rawCode,
+          masterCode: newMeta.masterCode,
+          cleanFinish: newMeta.cleanFinish,
+          customerIdVal: invCustomerId,
+          scrap: newMeta.scrap,
+          onlyOpen: false,
+          forUpdate: true,
+          allowScrapFallback: false,
+        });
+
+        // If a distinct SO exists specifically for newMeta.scrap, keep scrap-isolated SOs separate
+        if (exactNewOrders.length > 0) continue;
+
+        let carryOld = 0;
+        for (const ok of candidateOldKeys) {
+          carryOld += remainingOld[ok] || 0;
+          delete remainingOld[ok];
+        }
+        delete remainingNew[newKey];
+        const delta = newPcs - carryOld;
+        if (delta !== 0) {
+          pairedAdjustments.push({
+            key: newKey,
+            meta: newMeta,
+            deltaPcs: delta,
+          });
+        }
+      }
+
+      // 1c) Unpaired removed old lines (delta < 0) and newly added new lines (delta > 0)
+      for (const ok of Object.keys(remainingOld)) {
+        const oldPcs = remainingOld[ok] || 0;
+        if (oldPcs > 0) {
+          pairedAdjustments.push({ key: ok, meta: oldAgg.orderMeta[ok], deltaPcs: -oldPcs });
+        }
+      }
+      for (const nk of Object.keys(remainingNew)) {
+        const newPcs = remainingNew[nk] || 0;
+        if (newPcs > 0) {
+          pairedAdjustments.push({ key: nk, meta: newAgg.orderMeta[nk], deltaPcs: newPcs });
+        }
+      }
 
       // 1) Adjust sales_orders by delta (new - old)
-      const orderKeys = new Set([...Object.keys(oldAgg.orders), ...Object.keys(newAgg.orders)]);
-      for (const key of orderKeys) {
-        const oldPcs = oldAgg.orders[key] || 0;
-        const newPcs = newAgg.orders[key] || 0;
-        const deltaPcs = newPcs - oldPcs;
+      for (const adj of pairedAdjustments) {
+        const { key, meta, deltaPcs } = adj;
         if (deltaPcs === 0) continue;
 
-        const meta = newAgg.orderMeta[key] || oldAgg.orderMeta[key];
         const [fallbackCode, fallbackFinish] = key.split('|||');
         const itemCode = meta?.rawCode || fallbackCode;
         const masterItemCode = meta?.masterCode || (await resolveMasterItemCode(connection, itemCode));
@@ -1535,6 +1631,7 @@ const Invoice = {
       };
 
       const oldAgg = {};
+      const oldByBase = {};
       if (invoice_id) {
         const [existingItems] = await connection.query(
           'SELECT item_code, item_finish, total_pcs, brass FROM invoice_items WHERE invoice_id = ?',
@@ -1545,10 +1642,13 @@ const Invoice = {
           const cleanFinish = String(row.item_finish || '').replace(/\s*\(Scrap:.*?\)\s*/gi, '').trim();
           const pcs = toNum(row.total_pcs);
           if (!cleanCode || !cleanFinish || pcs === 0) continue;
-          const resolvedCode = (await resolveMasterItemCode(connection, cleanCode)) || cleanCode;
+          const { keyCode } = await resolveOrderItemKeyCode(connection, cleanCode, customerIdVal);
           const scrapKey = buildScrapKey(parseScrapValue(row.brass ?? 0));
-          const key = `${resolvedCode}|||${cleanFinish.toLowerCase()}|||${scrapKey}`;
+          const baseKey = `${keyCode}|||${cleanFinish.toLowerCase()}`;
+          const key = `${baseKey}|||${scrapKey}`;
           oldAgg[key] = (oldAgg[key] || 0) + pcs;
+          if (!oldByBase[baseKey]) oldByBase[baseKey] = {};
+          oldByBase[baseKey][scrapKey] = (oldByBase[baseKey][scrapKey] || 0) + pcs;
         }
       }
 
@@ -1560,28 +1660,42 @@ const Invoice = {
         const pcs = toNum(line.total_pcs ?? line.totalPcs);
         if (!rawCode || !cleanFinish || pcs <= 0) continue;
 
-        const resolvedCode = (await resolveMasterItemCode(connection, rawCode)) || rawCode;
+        const { masterCode, keyCode } = await resolveOrderItemKeyCode(connection, rawCode, customerIdVal);
         const parsedScrap = parseScrapValue((line.brass ?? line.scrap_lb ?? line.scrap) ?? 0);
         const scrapKey = buildScrapKey(parsedScrap);
-        const key = `${resolvedCode}|||${cleanFinish.toLowerCase()}|||${scrapKey}`;
+        const baseKey = `${keyCode}|||${cleanFinish.toLowerCase()}`;
+        const key = `${baseKey}|||${scrapKey}`;
         if (!newAgg[key]) {
           newAgg[key] = {
             rawCode,
-            resolvedCode,
+            resolvedCode: masterCode,
             cleanFinish,
             totalPcs: 0,
             scrap: parsedScrap,
+            scrapKey,
+            baseKey,
           };
         }
         newAgg[key].totalPcs += pcs;
       }
 
+      // First allocate exact scrap matches per baseKey so unused cross-scrap fallback never double-counts
+      const remainingOldByBase = {};
+      for (const [bKey, scrapMap] of Object.entries(oldByBase)) {
+        remainingOldByBase[bKey] = { ...scrapMap };
+      }
+      const exactUsedByKey = {};
+      for (const [key, info] of Object.entries(newAgg)) {
+        const exactAvail = remainingOldByBase[info.baseKey]?.[info.scrapKey] || 0;
+        if (exactAvail > 0) {
+          exactUsedByKey[key] = exactAvail;
+          delete remainingOldByBase[info.baseKey][info.scrapKey];
+        }
+      }
+
       const shortages = [];
       for (const [key, info] of Object.entries(newAgg)) {
-        const oldPcs = oldAgg[key] || 0;
-        const requiredPcs = invoice_id ? Math.max(0, info.totalPcs - oldPcs) : info.totalPcs;
-        if (requiredPcs <= 0) continue;
-
+        let oldPcs = exactUsedByKey[key] || 0;
         const orders = await queryMatchingSalesOrders(connection, {
           rawCode: info.rawCode,
           masterCode: info.resolvedCode,
@@ -1591,6 +1705,40 @@ const Invoice = {
           onlyOpen: false,
           preferOpenFirst: true,
         });
+
+        // If exact scrap didn't cover oldPcs in edit mode, check if unused oldAgg qty on the
+        // same item+finish can be carried over (e.g. scrap changed/cleared or finish re-selected
+        // on the same non-split SO, without pulling from an unrelated scrap-specific SO).
+        if (invoice_id && info.totalPcs > oldPcs) {
+          const unusedScrapMap = remainingOldByBase[info.baseKey];
+          if (unusedScrapMap && Object.keys(unusedScrapMap).length > 0) {
+            const exactNewOrders = await queryMatchingSalesOrders(connection, {
+              rawCode: info.rawCode,
+              masterCode: info.resolvedCode,
+              cleanFinish: info.cleanFinish,
+              customerIdVal,
+              scrap: info.scrap,
+              onlyOpen: false,
+              allowScrapFallback: false,
+            });
+            if (exactNewOrders.length === 0) {
+              for (const sKey of Object.keys(unusedScrapMap)) {
+                const needMore = Math.max(0, info.totalPcs - oldPcs);
+                if (needMore <= 0) break;
+                const avail = unusedScrapMap[sKey] || 0;
+                const take = Math.min(needMore, avail);
+                if (take > 0) {
+                  oldPcs += take;
+                  unusedScrapMap[sKey] = avail - take;
+                  if (unusedScrapMap[sKey] <= 0) delete unusedScrapMap[sKey];
+                }
+              }
+            }
+          }
+        }
+
+        const requiredPcs = invoice_id ? Math.max(0, info.totalPcs - oldPcs) : info.totalPcs;
+        if (requiredPcs <= 0) continue;
 
         const formatOrder = (o) => {
           const rem = toNum(o.quantity_pcs);

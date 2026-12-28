@@ -191,11 +191,11 @@ const SalesInvoice = {
         }
       } else {
         const seenFinishes = new Set(
-          salesOrders.map((r) => String(r.finish || '').trim().toLowerCase()).filter(Boolean)
+          salesOrders.map((r) => `${String(r.finish || '').trim().toLowerCase()}|${parseFloat(r.scrap) || 0}`).filter(Boolean)
         );
         for (const row of allRows) {
-          const finishKey = String(row.finish || '').trim().toLowerCase();
-          if (finishKey && !seenFinishes.has(finishKey)) {
+          const finishKey = `${String(row.finish || '').trim().toLowerCase()}|${parseFloat(row.scrap) || 0}`;
+          if (String(row.finish || '').trim() && !seenFinishes.has(finishKey)) {
             seenFinishes.add(finishKey);
             salesOrders.push({ ...row, remaining_pcs: getEffectiveRem(row) });
           }
