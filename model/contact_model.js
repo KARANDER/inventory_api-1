@@ -256,6 +256,202 @@ const getOpeningDueDateSelectSql = ({
   return `${openingDateSql}, ${textExtraSql}, ${isJobWorkSql}`;
 };
 
+const toLocalMidnight = (val) => {
+  if (!val) return null;
+  if (val instanceof Date) {
+    if (isNaN(val.getTime())) return null;
+    return new Date(val.getFullYear(), val.getMonth(), val.getDate());
+  }
+  const str = String(val).trim();
+  const m = str.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (m) return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  const d = new Date(str);
+  if (isNaN(d.getTime())) return null;
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate());
+};
+
+/**
+ * Calculate Manager-style FIFO overdue days for Customer rows:
+ * - No credit period subtracted (counts from invoice_date / opening_due_date directly)
+ * - Settles Old Due (Opening Balance), Sales Invoices, and Debit Notes chronologically (FIFO)
+ * - Returns days elapsed on the oldest unpaid balance (0 when total_amount <= 0)
+ */
+const attachCustomerOverdueInfo = async (rows, { isSingle = false } = {}) => {
+  if (!Array.isArray(rows) || rows.length === 0) return rows;
+
+  const customerRows = rows.filter((r) => r && r.type === 'Customer');
+  if (customerRows.length === 0) return rows;
+
+  const contactIds = [...new Set(customerRows.map((r) => r.id).filter(Boolean))];
+  const custCodes = [
+    ...new Set(customerRows.map((r) => String(r.code || '').trim()).filter(Boolean)),
+  ];
+
+  const [invoiceRows] = custCodes.length
+    ? await db.query(
+        `SELECT id, customer_id, invoice_number, invoice_date, grand_total
+         FROM invoices
+         WHERE customer_id IN (?)
+         ORDER BY invoice_date ASC, id ASC`,
+        [custCodes]
+      )
+    : [[]];
+
+  const [receiptRows] = contactIds.length
+    ? await db.query(
+        `SELECT id, contact_id, date, amount
+         FROM receipts
+         WHERE contact_id IN (?)
+         ORDER BY date ASC, id ASC`,
+        [contactIds]
+      )
+    : [[]];
+
+  const invoicesByCode = new Map();
+  for (const inv of invoiceRows) {
+    const code = String(inv.customer_id || '').trim();
+    if (!invoicesByCode.has(code)) invoicesByCode.set(code, []);
+    invoicesByCode.get(code).push(inv);
+  }
+
+  const receiptsByContactId = new Map();
+  for (const rec of receiptRows) {
+    const cid = rec.contact_id;
+    if (!receiptsByContactId.has(cid)) receiptsByContactId.set(cid, []);
+    receiptsByContactId.get(cid).push(rec);
+  }
+
+  const now = new Date();
+  const todayMs = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const MS_PER_DAY = 86400000;
+
+  for (const row of rows) {
+    if (!row || row.type !== 'Customer') {
+      if (isSingle) row.days_overdue = 0;
+      else {
+        row.overdue_days = 0;
+        row.invoice_number = null;
+        row.remaining_amount = null;
+      }
+      continue;
+    }
+
+    const totalDue = parseFloat(row.total_amount) || 0;
+    if (totalDue <= 0.005) {
+      if (isSingle) row.days_overdue = 0;
+      else {
+        row.overdue_days = 0;
+        row.invoice_number = null;
+        row.remaining_amount = null;
+      }
+      continue;
+    }
+
+    const openNo1 = parseFloat(row.opening_no_1) || 0;
+    const openNo2 = parseFloat(row.opening_no_2) || 0;
+    const rawOpen =
+      row.opening_balance !== null && row.opening_balance !== undefined
+        ? parseFloat(row.opening_balance) || 0
+        : openNo1 + openNo2;
+
+    const custReceipts = receiptsByContactId.get(row.id) || [];
+    let totalCredits = rawOpen < 0 ? Math.abs(rawOpen) : 0;
+    const debitNotes = [];
+
+    for (const r of custReceipts) {
+      const amt = parseFloat(r.amount) || 0;
+      if (amt > 0) {
+        totalCredits += amt;
+      } else if (amt < 0) {
+        debitNotes.push({
+          id: r.id,
+          date: r.date,
+          amount: Math.abs(amt),
+        });
+      }
+    }
+
+    const debitItems = [];
+    if (rawOpen > 0.005) {
+      const explicitOpDate = row.opening_due_date || null;
+      const opDisplayDate = explicitOpDate || row.created_at || row.date || null;
+      const explicitOpMs = explicitOpDate ? toLocalMidnight(explicitOpDate)?.getTime() : null;
+      debitItems.push({
+        type: 'OLD_DUE',
+        id: 0,
+        invoice_number: null,
+        date: opDisplayDate,
+        amount: rawOpen,
+        sortMs: explicitOpMs !== null && explicitOpMs !== undefined ? explicitOpMs : Number.MIN_SAFE_INTEGER,
+        orderType: 0,
+      });
+    }
+
+    const custCode = String(row.code || '').trim();
+    const custInvoices = custCode ? invoicesByCode.get(custCode) || [] : [];
+    for (const inv of custInvoices) {
+      const grand = parseFloat(inv.grand_total) || 0;
+      if (grand <= 0.005) continue;
+      const invMs = toLocalMidnight(inv.invoice_date)?.getTime() ?? 0;
+      debitItems.push({
+        type: 'INVOICE',
+        id: inv.id,
+        invoice_number: inv.invoice_number || null,
+        date: inv.invoice_date,
+        amount: grand,
+        sortMs: invMs,
+        orderType: 1,
+      });
+    }
+
+    for (const dn of debitNotes) {
+      const dnMs = toLocalMidnight(dn.date)?.getTime() ?? 0;
+      debitItems.push({
+        type: 'DEBIT_NOTE',
+        id: dn.id,
+        invoice_number: null,
+        date: dn.date,
+        amount: dn.amount,
+        sortMs: dnMs,
+        orderType: 2,
+      });
+    }
+
+    debitItems.sort(
+      (a, b) => a.sortMs - b.sortMs || a.orderType - b.orderType || (a.id || 0) - (b.id || 0)
+    );
+
+    let avail = totalCredits;
+    let oldestUnpaid = null;
+    let oldestUnpaidRemaining = null;
+    for (const item of debitItems) {
+      if (avail >= item.amount - 0.005) {
+        avail = Math.max(0, avail - item.amount);
+      } else {
+        oldestUnpaid = item;
+        oldestUnpaidRemaining = Math.round((item.amount - avail) * 100) / 100;
+        avail = 0;
+        break;
+      }
+    }
+
+    const docMidnight = oldestUnpaid ? toLocalMidnight(oldestUnpaid.date) : null;
+    const overdueDays = docMidnight
+      ? Math.max(0, Math.round((todayMs - docMidnight.getTime()) / MS_PER_DAY))
+      : 0;
+
+    if (isSingle) {
+      row.days_overdue = overdueDays;
+    } else {
+      row.overdue_days = overdueDays;
+      row.invoice_number = oldestUnpaid?.invoice_number || null;
+      row.remaining_amount = oldestUnpaidRemaining;
+    }
+  }
+
+  return rows;
+};
+
 ensureContactExtraColumns().catch(() => {});
 
 const Contact = {
@@ -391,23 +587,14 @@ const Contact = {
             ${splitSql},
             sd.credit_limit, sd.division, sd.due_date, sd.payment_status, sd.note, sd.note_date,
             sd.material_type, sd.opening_net_kg, sd.total_net_kg,
-            COALESCE(
-                (
-                    SELECT DATEDIFF(CURDATE(), i.invoice_date)
-                    FROM invoices i
-                    WHERE i.customer_id = c.code
-                    AND i.remaining_amount > 0
-                    ORDER BY i.created_at DESC, i.id DESC
-                    LIMIT 1
-                ),
-                0
-            ) AS days_overdue
+            0 AS days_overdue
         FROM contacts c
         LEFT JOIN customer_details cd ON c.id = cd.contact_id
         LEFT JOIN supplier_details sd ON c.id = sd.contact_id
         WHERE c.id = ?
     `;
     const [rows] = await db.query(query, [id]);
+    await attachCustomerOverdueInfo(rows, { isSingle: true });
     return rows.length > 0 ? rows[0] : null;
   },
 
@@ -431,39 +618,16 @@ const Contact = {
             ${splitSql},
             sd.credit_limit, sd.division, sd.due_date, sd.payment_status, sd.note, sd.note_date,
             sd.material_type, sd.opening_net_kg, sd.total_net_kg,
-            COALESCE(
-                (
-                    SELECT DATEDIFF(CURDATE(), i.invoice_date)
-                    FROM invoices i
-                    WHERE i.customer_id = c.code
-                    AND i.remaining_amount > 0
-                    ORDER BY i.created_at DESC, i.id DESC
-                    LIMIT 1
-                ),
-                0
-            ) AS overdue_days,
-            (
-                SELECT i.invoice_number
-                FROM invoices i
-                WHERE i.customer_id = c.code
-                AND i.remaining_amount > 0
-                ORDER BY i.created_at DESC, i.id DESC
-                LIMIT 1
-            ) AS invoice_number,
-            (
-                SELECT i.remaining_amount
-                FROM invoices i
-                WHERE i.customer_id = c.code
-                AND i.remaining_amount > 0
-                ORDER BY i.created_at DESC, i.id DESC
-                LIMIT 1
-            ) AS remaining_amount
+            0 AS overdue_days,
+            NULL AS invoice_number,
+            NULL AS remaining_amount
         FROM contacts c
         LEFT JOIN customer_details cd ON c.id = cd.contact_id
         LEFT JOIN supplier_details sd ON c.id = sd.contact_id
         ORDER BY c.contact_name ASC, c.id ASC
     `;
     const [rows] = await db.query(query);
+    await attachCustomerOverdueInfo(rows);
     return rows;
   },
 
@@ -801,33 +965,9 @@ const Contact = {
         ${splitSql},
         sd.credit_limit, sd.division, sd.due_date, sd.payment_status, sd.note, sd.note_date,
      sd.material_type, sd.opening_net_kg, sd.total_net_kg,
-        COALESCE(
-          (
-            SELECT DATEDIFF(CURDATE(), i.invoice_date)
-            FROM invoices i
-            WHERE i.customer_id = c.code
-            AND i.remaining_amount > 0
-            ORDER BY i.created_at DESC, i.id DESC
-            LIMIT 1
-          ),
-          0
-        ) AS overdue_days,
-        (
-          SELECT i.invoice_number
-          FROM invoices i
-          WHERE i.customer_id = c.code
-          AND i.remaining_amount > 0
-          ORDER BY i.created_at DESC, i.id DESC
-          LIMIT 1
-        ) AS invoice_number,
-        (
-          SELECT i.remaining_amount
-          FROM invoices i
-          WHERE i.customer_id = c.code
-          AND i.remaining_amount > 0
-          ORDER BY i.created_at DESC, i.id DESC
-          LIMIT 1
-        ) AS remaining_amount
+        0 AS overdue_days,
+        NULL AS invoice_number,
+        NULL AS remaining_amount
       FROM contacts c
       LEFT JOIN customer_details cd ON c.id = cd.contact_id
       LEFT JOIN supplier_details sd ON c.id = sd.contact_id
@@ -837,6 +977,7 @@ const Contact = {
     `;
 
     const [rows] = await db.query(dataQuery, [...queryParams, limit, offset]);
+    await attachCustomerOverdueInfo(rows);
 
     return {
       data: rows,
