@@ -41,7 +41,7 @@ const SalesOrder = {
     const rawUrgent = orderData.is_urgent ?? orderData.isUrgent;
     orderData.is_urgent = toTinyBool(rawUrgent);
     const rawMw = orderData.is_mw ?? orderData.isMw;
-    orderData.is_mw = toTinyBool(rawMw);
+    orderData.is_mw = rawMw === undefined || rawMw === null ? 1 : toTinyBool(rawMw);
 
     const round2 = (n) => Math.round((parseFloat(n) || 0) * 100) / 100;
     const round3 = (n) => Math.round((parseFloat(n) || 0) * 1000) / 1000;
