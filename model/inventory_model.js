@@ -131,9 +131,40 @@ const InventoryItem = {
     return rows;
   },
   searchByExactItemCode: async (itemCode) => {
-    const query = `SELECT description, kg_dz FROM master_items WHERE item_code = ? LIMIT 1`;
-    const rows = await db.query(query, [itemCode]);
-    return rows[0] || null;
+    const [masterRows] = await db.query(
+      'SELECT description, kg_dz FROM master_items WHERE item_code = ? LIMIT 1',
+      [itemCode]
+    );
+    if (masterRows.length > 0) {
+      return masterRows;
+    }
+
+    // Fallback to packaging inventory tables so Box / Shrink / Carton / LD auto-fill description & kg_dzn
+    const [cartonRows] = await db.query(
+      "SELECT 'Carton' AS description, 0 AS kg_dz FROM carton_inventory WHERE carton_name = ? LIMIT 1",
+      [itemCode]
+    );
+    if (cartonRows.length > 0) return cartonRows;
+
+    const [boxRows] = await db.query(
+      "SELECT 'Box' AS description, 0 AS kg_dz FROM box_inventory WHERE box_name = ? LIMIT 1",
+      [itemCode]
+    );
+    if (boxRows.length > 0) return boxRows;
+
+    const [shrinkRows] = await db.query(
+      "SELECT 'Shrink' AS description, COALESCE(kg_dzn, 0) AS kg_dz FROM shrink_inventory WHERE shrink_name = ? LIMIT 1",
+      [itemCode]
+    );
+    if (shrinkRows.length > 0) return shrinkRows;
+
+    const [ldRows] = await db.query(
+      "SELECT 'LD' AS description, COALESCE(kg_dzn, 0) AS kg_dz FROM ld_inventory WHERE ld_name = ? LIMIT 1",
+      [itemCode]
+    );
+    if (ldRows.length > 0) return ldRows;
+
+    return [];
   },
 
 };

@@ -262,6 +262,18 @@ const applyPurchaseStockAdjustments = async (
     } catch (boxErr) {
       console.log('Box inventory update skipped:', boxErr.message);
     }
+
+    try {
+      const cartonDelta = Math.round(boxDelta);
+      if (cartonDelta !== 0) {
+        await connection.query(
+          'UPDATE carton_inventory SET carton_quantity = carton_quantity + ? WHERE carton_name = ?',
+          [cartonDelta, itemCode]
+        );
+      }
+    } catch (cartonErr) {
+      console.log('Carton inventory update skipped:', cartonErr.message);
+    }
   }
 
   if (wtDelta !== 0) {
@@ -546,6 +558,15 @@ const PurchaseInvoice = {
               WHERE box_name = ?
             `;
             await connection.query(updateBoxQuery, [totalPcs > 0 ? totalPcs : totalKg, itemCodeVal]);
+
+            // 3b. Carton Inventory Update (Pcs - INT column)
+            const cartonQty = Math.round(totalPcs > 0 ? totalPcs : totalKg);
+            if (cartonQty !== 0) {
+              await connection.query(
+                'UPDATE carton_inventory SET carton_quantity = carton_quantity + ? WHERE carton_name = ?',
+                [cartonQty, itemCodeVal]
+              );
+            }
 
             // 4. Shrink Inventory Update (KG) - skip in Pcs-only mode
             if (!isPcsInvoice) {
@@ -1291,6 +1312,19 @@ const PurchaseInvoice = {
           );
         } catch (boxErr) {
           console.log('Box inventory reversal skipped:', boxErr.message);
+        }
+
+        // 3.3b Reverse Carton Inventory (INT column)
+        try {
+          const cartonQty = Math.round(totalPcs > 0 ? totalPcs : totalKg);
+          if (cartonQty !== 0) {
+            await connection.query(
+              'UPDATE carton_inventory SET carton_quantity = carton_quantity - ? WHERE carton_name = ?',
+              [cartonQty, itemCode]
+            );
+          }
+        } catch (cartonErr) {
+          console.log('Carton inventory reversal skipped:', cartonErr.message);
         }
 
         // 3.4 Reverse Shrink Inventory & 3.5 Reverse LD Inventory - skip in Pcs-only mode
